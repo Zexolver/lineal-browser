@@ -34,6 +34,7 @@ Options:
   -s, --source       print the page source
   -w, --width N      columns for --dump (default: terminal width or 100)
   -p, --profile NAME use a separate profile (own cookies); default: `default`
+  -c, --container NAME  use a container inside the profile (own cookies); default: `default`
       --private      keep nothing on disk (no profile)
   -h, --help         show this help
   -V, --version      show the version
@@ -57,11 +58,19 @@ struct Args {
     output: Output,
     width: Option<usize>,
     profile: Option<String>,
+    container: Option<String>,
     private: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args { input: String::new(), output: Output::Browser, width: None, profile: None, private: false };
+    let mut args = Args {
+        input: String::new(),
+        output: Output::Browser,
+        width: None,
+        profile: None,
+        container: None,
+        private: false,
+    };
     let mut words = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -82,14 +91,15 @@ fn parse_args() -> Result<Args, String> {
                 args.width = Some(n.parse().map_err(|_| format!("bad width: {n}"))?);
             }
             "-p" | "--profile" => args.profile = Some(it.next().ok_or("--profile needs a name")?),
+            "-c" | "--container" => args.container = Some(it.next().ok_or("--container needs a name")?),
             "--private" => args.private = true,
             "--" => words.extend(it.by_ref()),
             s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option: {s}")),
             _ => words.push(a),
         }
     }
-    if args.private && args.profile.is_some() {
-        return Err("--private and --profile cannot be combined".into());
+    if args.private && (args.profile.is_some() || args.container.is_some()) {
+        return Err("--private cannot be combined with --profile or --container".into());
     }
     args.input = words.join(" ");
     Ok(args)
@@ -110,12 +120,13 @@ fn main() -> ExitCode {
     let req = app::resolve_input(&input, &search);
 
     // The browser uses the `default` profile unless told otherwise; dumps stay ephemeral unless
-    // a profile is named, so scripts and benchmarks start from a clean slate.
+    // a profile or container is named, so scripts and benchmarks start from a clean slate.
+    let named = args.profile.is_some() || args.container.is_some();
     let profile = if args.private {
         Ok(profile::Profile::ephemeral())
     } else if let Some(name) = &args.profile {
         profile::Profile::open(name)
-    } else if args.output == Output::Browser {
+    } else if args.output == Output::Browser || named {
         profile::Profile::open(profile::DEFAULT_PROFILE)
     } else {
         Ok(profile::Profile::ephemeral())
@@ -128,6 +139,8 @@ fn main() -> ExitCode {
         }
     };
 
+    let container = args.container.clone().unwrap_or_else(|| profile::DEFAULT_CONTAINER.into());
+
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -136,8 +149,8 @@ fn main() -> ExitCode {
         }
     };
     let result = match args.output {
-        Output::Browser => runtime.block_on(run(req, search, profile)).map_err(|e| e.to_string()),
-        _ => runtime.block_on(dump(req, &search, args.width, args.output, profile)),
+        Output::Browser => runtime.block_on(run(req, search, profile, &container)).map_err(|e| e.to_string()),
+        _ => runtime.block_on(dump(req, &search, args.width, args.output, profile, &container)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -148,8 +161,8 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(start: Request, search: String, profile: profile::Profile) -> io::Result<()> {
-    let jar = profile.cookie_jar();
+async fn run(start: Request, search: String, profile: profile::Profile, container: &str) -> io::Result<()> {
+    let jar = profile.cookie_jar(container).map_err(io::Error::other)?;
     let client = net::client(jar.clone()).map_err(io::Error::other)?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     // ratatui's hook (installed by `init`) restores the screen, then runs this one.
@@ -226,8 +239,9 @@ async fn dump(
     width: Option<usize>,
     output: Output,
     profile: profile::Profile,
+    container: &str,
 ) -> Result<(), String> {
-    let jar = profile.cookie_jar();
+    let jar = profile.cookie_jar(container)?;
     let client = net::client(jar.clone()).map_err(|e| e.to_string())?;
     let doc = loop {
         if pages::is_internal(&req.url) {

@@ -696,7 +696,10 @@ mod input_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn typing_into_a_field() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let engine = Engine::new(crate::net::client(crate::profile::Profile::ephemeral().cookie_jar()).unwrap(), tx);
+        let engine = Engine::new(
+            crate::net::client(crate::profile::Profile::ephemeral().cookie_jar("default").unwrap()).unwrap(),
+            tx,
+        );
         let url = Url::parse("about:blank").unwrap();
         let mut page = engine.page("<input name=q>", &url, 40, 10);
         assert!(page.focus_next(true), "focus moved");
@@ -727,7 +730,10 @@ mod submit_tests {
     async fn enter_submits_forms() {
         for action in ["https://example.org/s", "https://lineal.invalid/search"] {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let engine = Engine::new(crate::net::client(crate::profile::Profile::ephemeral().cookie_jar()).unwrap(), tx);
+            let engine = Engine::new(
+                crate::net::client(crate::profile::Profile::ephemeral().cookie_jar("default").unwrap()).unwrap(),
+                tx,
+            );
             let url = Url::parse("about:home").unwrap();
             let html = format!("<form action=\"{action}\"><input name=q><button>Go</button></form>");
             let mut page = engine.page(&html, &url, 40, 10);

@@ -1,7 +1,11 @@
-//! Profiles: named, isolated data directories (today: just cookies).
+//! Profiles and containers: named, isolated data (today: just cookies).
 //!
 //! A profile lives in `<data root>/profiles/<name>/`. Nothing is shared between profiles, so logging
 //! into a site in one never shows in another. An *ephemeral* profile keeps everything in memory.
+//!
+//! Inside a profile, *containers* split the data further, like Firefox's Multi-Account Containers:
+//! the same site can be logged into twice, or one site kept away from the others. The `default`
+//! container's data sits in the profile folder itself; the others in `containers/<name>/`.
 
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +17,7 @@ use reqwest::header::HeaderValue;
 use url::Url;
 
 pub const DEFAULT_PROFILE: &str = "default";
+pub const DEFAULT_CONTAINER: &str = "default";
 
 /// Where Lineal keeps its data: `$LINEAL_DATA`, else the platform's usual per-user data folder.
 pub fn data_root() -> Option<PathBuf> {
@@ -33,7 +38,7 @@ pub fn data_root() -> Option<PathBuf> {
     base.map(|b| b.join("lineal"))
 }
 
-/// Profile names become folder names, so keep them to a safe alphabet.
+/// Profile and container names become folder names, so keep them to a safe alphabet.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
@@ -62,8 +67,15 @@ impl Profile {
         Ok(Profile { dir: Some(dir) })
     }
 
-    pub fn cookie_jar(&self) -> Arc<Jar> {
-        Arc::new(Jar::load(self.dir.as_ref().map(|d| d.join("cookies.json"))))
+    /// The cookie jar of one container (created on first use). Each container has its own.
+    pub fn cookie_jar(&self, container: &str) -> Result<Arc<Jar>, String> {
+        if !valid_name(container) {
+            return Err(format!("bad container name `{container}` (use letters, digits, - and _; at most 64)"));
+        }
+        let Some(dir) = &self.dir else { return Ok(Arc::new(Jar::load(None))) };
+        let dir = if container == DEFAULT_CONTAINER { dir.clone() } else { dir.join("containers").join(container) };
+        create_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(Arc::new(Jar::load(Some(dir.join("cookies.json")))))
     }
 }
 
@@ -199,7 +211,7 @@ mod tests {
     fn persistent_cookies_survive_and_session_cookies_do_not() {
         let root = temp_root("persist");
         let profile = Profile::open_in(&root, "work").unwrap();
-        let jar = profile.cookie_jar();
+        let jar = profile.cookie_jar(DEFAULT_CONTAINER).unwrap();
         set(&jar, "https://example.org/", "keep=1; Max-Age=3600; Path=/");
         set(&jar, "https://example.org/", "temp=2; Path=/");
         assert_eq!(get(&jar, "https://example.org/").as_deref().map(|s| s.contains("temp=2")), Some(true));
@@ -207,7 +219,7 @@ mod tests {
         jar.save().unwrap();
         assert!(!jar.is_dirty());
 
-        let again = Profile::open_in(&root, "work").unwrap().cookie_jar();
+        let again = Profile::open_in(&root, "work").unwrap().cookie_jar(DEFAULT_CONTAINER).unwrap();
         assert_eq!(get(&again, "https://example.org/").as_deref(), Some("keep=1"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -215,18 +227,44 @@ mod tests {
     #[test]
     fn profiles_are_isolated() {
         let root = temp_root("isolated");
-        let a = Profile::open_in(&root, "a").unwrap().cookie_jar();
+        let a = Profile::open_in(&root, "a").unwrap().cookie_jar(DEFAULT_CONTAINER).unwrap();
         set(&a, "https://example.org/", "login=secret; Max-Age=3600");
         a.save().unwrap();
-        let b = Profile::open_in(&root, "b").unwrap().cookie_jar();
+        let b = Profile::open_in(&root, "b").unwrap().cookie_jar(DEFAULT_CONTAINER).unwrap();
         assert_eq!(get(&b, "https://example.org/"), None);
         assert_eq!(b.count(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
+    fn containers_are_isolated_within_a_profile() {
+        let root = temp_root("containers");
+        let profile = Profile::open_in(&root, "me").unwrap();
+        let personal = profile.cookie_jar(DEFAULT_CONTAINER).unwrap();
+        let work = profile.cookie_jar("work").unwrap();
+        set(&personal, "https://example.org/", "who=personal; Max-Age=3600");
+        set(&work, "https://example.org/", "who=work; Max-Age=3600");
+        assert_eq!(get(&personal, "https://example.org/").as_deref(), Some("who=personal"));
+        assert_eq!(get(&work, "https://example.org/").as_deref(), Some("who=work"));
+        personal.save().unwrap();
+        work.save().unwrap();
+
+        // Separate files, and they reload separately.
+        assert!(root.join("profiles/me/cookies.json").exists());
+        assert!(root.join("profiles/me/containers/work/cookies.json").exists());
+        let profile = Profile::open_in(&root, "me").unwrap();
+        assert_eq!(get(&profile.cookie_jar("work").unwrap(), "https://example.org/").as_deref(), Some("who=work"));
+        assert_eq!(get(&profile.cookie_jar("other").unwrap(), "https://example.org/"), None);
+        // The same container name in another profile is a different container.
+        let other = Profile::open_in(&root, "you").unwrap();
+        assert_eq!(get(&other.cookie_jar("work").unwrap(), "https://example.org/"), None);
+        assert!(profile.cookie_jar("../x").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn ephemeral_profile_never_writes() {
-        let jar = Profile::ephemeral().cookie_jar();
+        let jar = Profile::ephemeral().cookie_jar(DEFAULT_CONTAINER).unwrap();
         set(&jar, "https://example.org/", "a=1; Max-Age=3600");
         assert_eq!(get(&jar, "https://example.org/").as_deref(), Some("a=1"));
         jar.save().unwrap();
@@ -237,7 +275,7 @@ mod tests {
         let root = temp_root("damaged");
         let profile = Profile::open_in(&root, "x").unwrap();
         std::fs::write(root.join("profiles/x/cookies.json"), "{ not json").unwrap();
-        assert_eq!(profile.cookie_jar().count(), 0);
+        assert_eq!(profile.cookie_jar(DEFAULT_CONTAINER).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -246,7 +284,7 @@ mod tests {
     fn cookie_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let root = temp_root("perms");
-        let jar = Profile::open_in(&root, "p").unwrap().cookie_jar();
+        let jar = Profile::open_in(&root, "p").unwrap().cookie_jar(DEFAULT_CONTAINER).unwrap();
         set(&jar, "https://example.org/", "a=1; Max-Age=3600");
         jar.save().unwrap();
         let mode = std::fs::metadata(root.join("profiles/p/cookies.json")).unwrap().permissions().mode();
