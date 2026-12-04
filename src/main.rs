@@ -8,6 +8,7 @@ mod fonts;
 mod net;
 mod pages;
 mod paint;
+mod profile;
 mod ui;
 
 use std::io::{self, Write};
@@ -32,6 +33,8 @@ Options:
       --dump-html    render the page and print it as an HTML file of terminal cells
   -s, --source       print the page source
   -w, --width N      columns for --dump (default: terminal width or 100)
+  -p, --profile NAME use a separate profile (own cookies); default: `default`
+      --private      keep nothing on disk (no profile)
   -h, --help         show this help
   -V, --version      show the version
 
@@ -53,10 +56,12 @@ struct Args {
     input: String,
     output: Output,
     width: Option<usize>,
+    profile: Option<String>,
+    private: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args { input: String::new(), output: Output::Browser, width: None };
+    let mut args = Args { input: String::new(), output: Output::Browser, width: None, profile: None, private: false };
     let mut words = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -76,10 +81,15 @@ fn parse_args() -> Result<Args, String> {
                 let n = it.next().ok_or("--width needs a number")?;
                 args.width = Some(n.parse().map_err(|_| format!("bad width: {n}"))?);
             }
+            "-p" | "--profile" => args.profile = Some(it.next().ok_or("--profile needs a name")?),
+            "--private" => args.private = true,
             "--" => words.extend(it.by_ref()),
             s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option: {s}")),
             _ => words.push(a),
         }
+    }
+    if args.private && args.profile.is_some() {
+        return Err("--private and --profile cannot be combined".into());
     }
     args.input = words.join(" ");
     Ok(args)
@@ -99,6 +109,25 @@ fn main() -> ExitCode {
         if args.input.is_empty() { std::env::var("LINEAL_HOME").unwrap_or_default() } else { args.input.clone() };
     let req = app::resolve_input(&input, &search);
 
+    // The browser uses the `default` profile unless told otherwise; dumps stay ephemeral unless
+    // a profile is named, so scripts and benchmarks start from a clean slate.
+    let profile = if args.private {
+        Ok(profile::Profile::ephemeral())
+    } else if let Some(name) = &args.profile {
+        profile::Profile::open(name)
+    } else if args.output == Output::Browser {
+        profile::Profile::open(profile::DEFAULT_PROFILE)
+    } else {
+        Ok(profile::Profile::ephemeral())
+    };
+    let profile = match profile {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lineal: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -107,8 +136,8 @@ fn main() -> ExitCode {
         }
     };
     let result = match args.output {
-        Output::Browser => runtime.block_on(run(req, search)).map_err(|e| e.to_string()),
-        _ => runtime.block_on(dump(req, &search, args.width, args.output)),
+        Output::Browser => runtime.block_on(run(req, search, profile)).map_err(|e| e.to_string()),
+        _ => runtime.block_on(dump(req, &search, args.width, args.output, profile)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -119,8 +148,9 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(start: Request, search: String) -> io::Result<()> {
-    let client = net::client().map_err(io::Error::other)?;
+async fn run(start: Request, search: String, profile: profile::Profile) -> io::Result<()> {
+    let jar = profile.cookie_jar();
+    let client = net::client(jar.clone()).map_err(io::Error::other)?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     // ratatui's hook (installed by `init`) restores the screen, then runs this one.
     let previous = std::panic::take_hook();
@@ -137,6 +167,7 @@ async fn run(start: Request, search: String) -> io::Result<()> {
     app.navigate(start);
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut save_tick = tokio::time::interval(Duration::from_secs(5));
     // Events update state right away; the (comparatively expensive) repaint happens at most once
     // per frame, so a burst of mouse moves doesn't queue up dozens of paints.
     const FRAME: Duration = Duration::from_millis(25);
@@ -168,6 +199,9 @@ async fn run(start: Request, search: String) -> io::Result<()> {
                 pending = true;
             }
             _ = tokio::time::sleep(wait), if pending => {}
+            _ = save_tick.tick() => {
+                let _ = jar.save();
+            }
             _ = tick.tick(), if app.loading.is_some() || app.message.is_some() => {
                 if app.message.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
                     app.message = None;
@@ -179,14 +213,22 @@ async fn run(start: Request, search: String) -> io::Result<()> {
             break Ok(());
         }
     };
+    let _ = jar.save();
     let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
     result
 }
 
 /// `--dump`, `--dump-html`, `--source`: load one page, wait for its stylesheets, print it.
-async fn dump(mut req: Request, search: &str, width: Option<usize>, output: Output) -> Result<(), String> {
-    let client = net::client().map_err(|e| e.to_string())?;
+async fn dump(
+    mut req: Request,
+    search: &str,
+    width: Option<usize>,
+    output: Output,
+    profile: profile::Profile,
+) -> Result<(), String> {
+    let jar = profile.cookie_jar();
+    let client = net::client(jar.clone()).map_err(|e| e.to_string())?;
     let doc = loop {
         if pages::is_internal(&req.url) {
             match pages::about(&req.url, search) {
@@ -203,6 +245,7 @@ async fn dump(mut req: Request, search: &str, width: Option<usize>, output: Outp
             }
         }
     };
+    let _ = jar.save();
     let mut out = io::stdout().lock();
     if output == Output::Source {
         return out.write_all(doc.text.as_bytes()).map_err(|e| e.to_string());

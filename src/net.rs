@@ -1,12 +1,15 @@
 //! Networking: HTTP(S) via reqwest + rustls (ring), local files, charset decoding and downloads.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use encoding_rs::{Encoding, UTF_8};
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use tokio::io::AsyncWriteExt;
 use url::Url;
+
+use crate::profile::Jar;
 
 pub const USER_AGENT: &str =
     concat!("Lineal/", env!("CARGO_PKG_VERSION"), " (terminal browser; +https://github.com/Zexolver/lineal-browser)");
@@ -55,7 +58,7 @@ pub enum Outcome {
     Downloaded { path: PathBuf, bytes: u64 },
 }
 
-pub fn client() -> reqwest::Result<reqwest::Client> {
+pub fn client(jar: Arc<Jar>) -> reqwest::Result<reqwest::Client> {
     // Pure-Rust-friendly crypto (ring) instead of aws-lc, which needs cmake and is painful to cross-compile.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut headers = HeaderMap::new();
@@ -65,7 +68,7 @@ pub fn client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(headers)
-        .cookie_store(true)
+        .cookie_provider(jar)
         .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))

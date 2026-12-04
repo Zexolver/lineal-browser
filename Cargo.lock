@@ -1437,6 +1437,7 @@ dependencies = [
  "blitz-paint",
  "blitz-traits",
  "bytes",
+ "cookie_store",
  "crossterm",
  "encoding_rs",
  "futures-util",
