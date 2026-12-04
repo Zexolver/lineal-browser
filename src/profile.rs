@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use cookie_store::{CookieStore, RawCookie};
+
+use crate::cache::HttpCache;
 use reqwest::header::HeaderValue;
 use url::Url;
 
@@ -69,13 +71,25 @@ impl Profile {
 
     /// The cookie jar of one container (created on first use). Each container has its own.
     pub fn cookie_jar(&self, container: &str) -> Result<Arc<Jar>, String> {
+        let Some(dir) = self.container_dir(container)? else { return Ok(Arc::new(Jar::load(None))) };
+        Ok(Arc::new(Jar::load(Some(dir.join("cookies.json")))))
+    }
+
+    /// The container's HTTP cache. Private mode has none.
+    pub fn http_cache(&self, container: &str) -> Result<Arc<HttpCache>, String> {
+        let Some(dir) = self.container_dir(container)? else { return Ok(Arc::new(HttpCache::disabled())) };
+        Ok(Arc::new(HttpCache::open(dir.join("cache"))))
+    }
+
+    /// The folder holding one container's data (created on first use); `None` when ephemeral.
+    fn container_dir(&self, container: &str) -> Result<Option<PathBuf>, String> {
         if !valid_name(container) {
             return Err(format!("bad container name `{container}` (use letters, digits, - and _; at most 64)"));
         }
-        let Some(dir) = &self.dir else { return Ok(Arc::new(Jar::load(None))) };
+        let Some(dir) = &self.dir else { return Ok(None) };
         let dir = if container == DEFAULT_CONTAINER { dir.clone() } else { dir.join("containers").join(container) };
         create_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        Ok(Arc::new(Jar::load(Some(dir.join("cookies.json")))))
+        Ok(Some(dir))
     }
 }
 

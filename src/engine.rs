@@ -43,7 +43,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(client: reqwest::Client, tx: UnboundedSender<Msg>) -> Engine {
+    pub fn new(client: crate::net::Http, tx: UnboundedSender<Msg>) -> Engine {
         let mut font_ctx = parley::FontContext {
             source_cache: SourceCache::new_shared(),
             collection: Collection::new(CollectionOptions { shared: true, system_fonts: true }),
@@ -530,7 +530,7 @@ fn field_placeholders(doc: &BaseDocument, grid: &mut Grid) {
 // ---- providers ------------------------------------------------------------------------------
 
 struct Net {
-    client: reqwest::Client,
+    client: crate::net::Http,
     rt: tokio::runtime::Handle,
     pending: Arc<AtomicUsize>,
     /// Recently fetched subresources, so going back and forth doesn't refetch stylesheets.
@@ -598,22 +598,52 @@ impl NetProvider for Net {
     }
 }
 
-async fn fetch_resource(client: &reqwest::Client, req: &Request) -> Option<(Url, Bytes)> {
-    let mut builder = client.request(req.method.clone(), req.url.clone()).headers(req.headers.clone());
+async fn fetch_resource(http: &crate::net::Http, req: &Request) -> Option<(Url, Bytes)> {
+    use crate::cache::Lookup;
+    // Only plain GETs without credentials go through the HTTP cache.
+    let cacheable = req.method == reqwest::Method::GET
+        && matches!(req.body, Body::Empty)
+        && !req.headers.contains_key(reqwest::header::AUTHORIZATION);
+    let mut stale = None;
+    if cacheable {
+        match http.cache.lookup(&req.url, false).await {
+            Lookup::Fresh(entry) => return Some((entry.url, Bytes::from(entry.body))),
+            Lookup::Stale(entry) => stale = Some(entry),
+            Lookup::Miss => {}
+        }
+    }
+    let mut builder = http.client.request(req.method.clone(), req.url.clone()).headers(req.headers.clone());
     if let Body::Bytes(b) = &req.body {
         builder = builder.body(b.clone());
     }
+    if let Some(entry) = &stale {
+        if let Some(etag) = &entry.etag {
+            builder = builder.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        if let Some(date) = &entry.last_modified {
+            builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, date);
+        }
+    }
     let mut resp = builder.send().await.ok()?;
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        let entry = stale?;
+        http.cache.refresh(&req.url, &entry, resp.headers());
+        return Some((entry.url, Bytes::from(entry.body)));
+    }
     if !resp.status().is_success() {
         return None;
     }
     let url = resp.url().clone();
+    let (status, response_headers) = (resp.status().as_u16(), resp.headers().clone());
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.ok()? {
         body.extend_from_slice(&chunk);
         if body.len() > MAX_RESOURCE {
             return None;
         }
+    }
+    if cacheable {
+        http.cache.store(&req.url, &url, status, &response_headers, &body);
     }
     Some((url, Bytes::from(body)))
 }
@@ -697,7 +727,11 @@ mod input_tests {
     async fn typing_into_a_field() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let engine = Engine::new(
-            crate::net::client(crate::profile::Profile::ephemeral().cookie_jar("default").unwrap()).unwrap(),
+            crate::net::client(
+                crate::profile::Profile::ephemeral().cookie_jar("default").unwrap(),
+                std::sync::Arc::new(crate::cache::HttpCache::disabled()),
+            )
+            .unwrap(),
             tx,
         );
         let url = Url::parse("about:blank").unwrap();
@@ -731,7 +765,11 @@ mod submit_tests {
         for action in ["https://example.org/s", "https://lineal.invalid/search"] {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let engine = Engine::new(
-                crate::net::client(crate::profile::Profile::ephemeral().cookie_jar("default").unwrap()).unwrap(),
+                crate::net::client(
+                    crate::profile::Profile::ephemeral().cookie_jar("default").unwrap(),
+                    std::sync::Arc::new(crate::cache::HttpCache::disabled()),
+                )
+                .unwrap(),
                 tx,
             );
             let url = Url::parse("about:home").unwrap();

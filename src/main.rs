@@ -1,6 +1,7 @@
 //! Lineal: a lightweight web browser for the terminal.
 
 mod app;
+mod cache;
 mod editor;
 mod engine;
 #[cfg(target_os = "linux")]
@@ -163,7 +164,8 @@ fn main() -> ExitCode {
 
 async fn run(start: Request, search: String, profile: profile::Profile, container: &str) -> io::Result<()> {
     let jar = profile.cookie_jar(container).map_err(io::Error::other)?;
-    let client = net::client(jar.clone()).map_err(io::Error::other)?;
+    let cache = profile.http_cache(container).map_err(io::Error::other)?;
+    let client = net::client(jar.clone(), cache).map_err(io::Error::other)?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     // ratatui's hook (installed by `init`) restores the screen, then runs this one.
     let previous = std::panic::take_hook();
@@ -242,7 +244,8 @@ async fn dump(
     container: &str,
 ) -> Result<(), String> {
     let jar = profile.cookie_jar(container)?;
-    let client = net::client(jar.clone()).map_err(|e| e.to_string())?;
+    let cache = profile.http_cache(container)?;
+    let client = net::client(jar.clone(), cache).map_err(|e| e.to_string())?;
     let doc = loop {
         if pages::is_internal(&req.url) {
             match pages::about(&req.url, search) {

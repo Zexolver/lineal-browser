@@ -9,6 +9,7 @@ use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_DISPOSITION, CONTENT_TYPE
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
+use crate::cache::{Entry, HttpCache, Lookup};
 use crate::profile::Jar;
 
 pub const USER_AGENT: &str =
@@ -28,12 +29,21 @@ pub struct Request {
     pub url: Url,
     pub method: Method,
     pub body: Option<String>,
+    /// Reload: check with the server even if the cache says the page is fresh.
+    pub revalidate: bool,
 }
 
 impl Request {
     pub fn get(url: Url) -> Self {
-        Self { url, method: Method::Get, body: None }
+        Self { url, method: Method::Get, body: None, revalidate: false }
     }
+}
+
+/// The HTTP client together with this container's cache. Cheap to clone.
+#[derive(Clone)]
+pub struct Http {
+    pub client: reqwest::Client,
+    pub cache: Arc<HttpCache>,
 }
 
 /// A fetched text document.
@@ -58,21 +68,22 @@ pub enum Outcome {
     Downloaded { path: PathBuf, bytes: u64 },
 }
 
-pub fn client(jar: Arc<Jar>) -> reqwest::Result<reqwest::Client> {
+pub fn client(jar: Arc<Jar>, cache: Arc<HttpCache>) -> reqwest::Result<Http> {
     // Pure-Rust-friendly crypto (ring) instead of aws-lc, which needs cmake and is painful to cross-compile.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"));
     headers
         .insert(ACCEPT_LANGUAGE, HeaderValue::from_str(&accept_language()).unwrap_or(HeaderValue::from_static("en")));
-    reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(headers)
         .cookie_provider(jar)
         .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
-        .build()
+        .build()?;
+    Ok(Http { client, cache })
 }
 
 /// `LANG=de_DE.UTF-8` -> `de-DE,de;q=0.9,en;q=0.5`.
@@ -86,25 +97,58 @@ fn accept_language() -> String {
     if primary == "en" { format!("{tag},en;q=0.9") } else { format!("{tag},{primary};q=0.9,en;q=0.5") }
 }
 
-pub async fn fetch(client: &reqwest::Client, req: &Request) -> Result<Outcome, String> {
+pub async fn fetch(http: &Http, req: &Request) -> Result<Outcome, String> {
     match req.url.scheme() {
-        "http" | "https" => fetch_http(client, req).await,
+        "http" | "https" => fetch_http(http, req).await,
         "file" => fetch_file(&req.url).await,
         other => Err(format!("unsupported URL scheme `{other}:`")),
     }
 }
 
-async fn fetch_http(client: &reqwest::Client, req: &Request) -> Result<Outcome, String> {
-    let builder = match req.method {
-        Method::Get => client.get(req.url.clone()),
-        Method::Post => client
+/// A cached entry as if it had just been fetched.
+fn outcome_from_entry(entry: Entry) -> Outcome {
+    let (mime, charset) = parse_content_type(&entry.content_type);
+    let html = mime == "text/html" || mime == "application/xhtml+xml" || mime.is_empty();
+    let text = decode(&entry.body, charset.as_deref(), html);
+    Outcome::Doc(Document { url: entry.url, mime, text, status: entry.status })
+}
+
+async fn fetch_http(http: &Http, req: &Request) -> Result<Outcome, String> {
+    let cacheable = req.method == Method::Get;
+    let mut stale = None;
+    if cacheable {
+        match http.cache.lookup(&req.url, req.revalidate).await {
+            Lookup::Fresh(entry) => return Ok(outcome_from_entry(entry)),
+            Lookup::Stale(entry) => stale = Some(entry),
+            Lookup::Miss => {}
+        }
+    }
+    let mut builder = match req.method {
+        Method::Get => http.client.get(req.url.clone()),
+        Method::Post => http
+            .client
             .post(req.url.clone())
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(req.body.clone().unwrap_or_default()),
     };
+    if let Some(entry) = &stale {
+        if let Some(etag) = &entry.etag {
+            builder = builder.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        if let Some(date) = &entry.last_modified {
+            builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, date);
+        }
+    }
     let mut resp = builder.send().await.map_err(describe_error)?;
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some(entry) = stale {
+            http.cache.refresh(&req.url, &entry, resp.headers());
+            return Ok(outcome_from_entry(entry));
+        }
+    }
     let url = resp.url().clone();
     let status = resp.status().as_u16();
+    let response_headers = resp.headers().clone();
     let header = |name| resp.headers().get(name).and_then(|v: &HeaderValue| v.to_str().ok()).map(str::to_owned);
     let content_type = header(CONTENT_TYPE).unwrap_or_default();
     let disposition = header(CONTENT_DISPOSITION).unwrap_or_default();
@@ -131,6 +175,9 @@ async fn fetch_http(client: &reqwest::Client, req: &Request) -> Result<Outcome, 
             body.truncate(MAX_DOCUMENT);
             break;
         }
+    }
+    if cacheable {
+        http.cache.store(&req.url, &url, status, &response_headers, &body);
     }
     let html = mime == "text/html" || mime == "application/xhtml+xml" || mime.is_empty();
     let text = decode(&body, charset.as_deref(), html);
@@ -323,6 +370,75 @@ mod tests {
         let html = b"<html><head><meta charset=\"windows-1252\"></head><body>caf\xe9</body>";
         assert!(decode(html, None, true).contains("café"));
         assert!(decode("café".as_bytes(), None, true).contains("café"));
+    }
+
+    /// A one-thread HTTP server: every request is counted, `/` answers `max-age=3600` + ETag, and
+    /// a matching `If-None-Match` gets a 304. Returns (address, request count, conditional count).
+    fn test_server() -> (String, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}/", listener.local_addr().unwrap());
+        let (hits, conds) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (h, c) = (hits.clone(), conds.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut stream = stream;
+                let mut conditional = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    conditional |= line.to_ascii_lowercase().starts_with("if-none-match: \"v1\"");
+                }
+                h.fetch_add(1, Ordering::SeqCst);
+                let reply = if conditional {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let body = "<p>hello</p>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nETag: \"v1\"\r\nCache-Control: max-age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (addr, hits, conds)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cache_serves_fresh_pages_and_reload_revalidates() {
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!("lineal-net-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(HttpCache::open(dir.clone()));
+        let http = client(crate::profile::Profile::ephemeral().cookie_jar("default").unwrap(), cache).unwrap();
+        let (addr, hits, conds) = test_server();
+        let mut req = Request::get(Url::parse(&addr).unwrap());
+        let text = |o: Outcome| match o {
+            Outcome::Doc(d) => d.text,
+            _ => panic!("not a document"),
+        };
+
+        assert_eq!(text(fetch(&http, &req).await.unwrap()), "<p>hello</p>");
+        // The cache write happens in the background; wait for it.
+        for _ in 0..100 {
+            if matches!(http.cache.lookup(&req.url, false).await, Lookup::Fresh(_)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(text(fetch(&http, &req).await.unwrap()), "<p>hello</p>");
+        assert_eq!((hits.load(Ordering::SeqCst), conds.load(Ordering::SeqCst)), (1, 0), "second load from cache");
+
+        req.revalidate = true; // reload
+        assert_eq!(text(fetch(&http, &req).await.unwrap()), "<p>hello</p>");
+        assert_eq!((hits.load(Ordering::SeqCst), conds.load(Ordering::SeqCst)), (2, 1), "reload asks the server");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -62,7 +62,7 @@ pub struct Toolbar {
 }
 
 pub struct App {
-    client: reqwest::Client,
+    client: crate::net::Http,
     tx: UnboundedSender<Msg>,
     engine: Engine,
     generation: u64,
@@ -87,7 +87,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(client: reqwest::Client, tx: UnboundedSender<Msg>, search: String) -> App {
+    pub fn new(client: crate::net::Http, tx: UnboundedSender<Msg>, search: String) -> App {
         let engine = Engine::new(client.clone(), tx.clone());
         App {
             client,
@@ -223,10 +223,12 @@ impl App {
 
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Loaded { generation, req, push, scroll, result } => {
+            Msg::Loaded { generation, mut req, push, scroll, result } => {
                 if generation != self.generation {
                     return;
                 }
+                // Only the reload itself revalidates; going back to this entry later shouldn't.
+                req.revalidate = false;
                 self.loading = None;
                 match result {
                     Ok(Outcome::Doc(doc)) => self.show(req, Rc::new(doc), push, scroll, true),
@@ -320,7 +322,8 @@ impl App {
 
     fn reload(&mut self) {
         let Some(e) = self.history.get(self.index) else { return };
-        let (req, scroll) = (e.req.clone(), self.page.as_ref().map(|p| p.scroll_info().0));
+        let (mut req, scroll) = (e.req.clone(), self.page.as_ref().map(|p| p.scroll_info().0));
+        req.revalidate = true;
         self.load(req, false, scroll);
     }
 
@@ -565,7 +568,7 @@ fn request_from(options: NavigationOptions) -> Request {
         Body::Empty => None,
     };
     if post {
-        Request { url: options.url, method: Method::Post, body: Some(body.unwrap_or_default()) }
+        Request { url: options.url, method: Method::Post, body: Some(body.unwrap_or_default()), revalidate: false }
     } else {
         Request::get(options.url)
     }
