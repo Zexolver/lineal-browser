@@ -41,6 +41,15 @@ bytes = "1"
 # which would scribble over the terminal UI.
 icu_provider = { version = "2", default-features = false, features = ["logging"] }
 
+# JavaScript: QuickJS, built from its C source into the binary (nothing to install to run it).
+# The Brimstone engine has a build of its own in `engines/brimstone`.
+rquickjs = { version = "0.15", optional = true }
+
+[features]
+default = []
+# `cargo build --release --features js-quickjs`
+js-quickjs = ["dep:rquickjs"]
+
 [profile.release]
 opt-level = "s"
 lto = true

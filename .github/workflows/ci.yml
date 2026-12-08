@@ -28,6 +28,9 @@ jobs:
         run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The build with the QuickJS JavaScript engine (compiles its C source on every platform).
+      - run: cargo clippy --all-targets --features js-quickjs -- -D warnings
+      - run: cargo test --features js-quickjs
 
   build:
     name: Build ${{ matrix.target }}

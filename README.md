@@ -13,7 +13,8 @@ Built with [tokio](https://tokio.rs), [ratatui](https://ratatui.rs) and
 [Blitz](https://github.com/DioxusLabs/blitz) (Stylo + Taffy + Parley), plus rustls for HTTPS.
 Pure Rust apart from `ring`'s crypto.
 
-> **Status: early alpha.** No JavaScript yet, images show as placeholders, one tab.
+> **Status: early alpha.** Pages don't run JavaScript yet (the engines are in, see below), images
+> show as placeholders, one tab.
 
 ## Features
 
@@ -31,6 +32,22 @@ Pure Rust apart from `ring`'s crypto.
 - Ad and tracker blocking with Brave's `adblock` engine and the uBlock Origin / EasyList lists,
   downloaded in the background into `<data folder>/filters/` (put your own `*.txt` list there too);
   `--no-blocking` turns it off, `--update-filters` refreshes the lists now
+
+## JavaScript engines (work in progress)
+
+Pages don't run scripts yet, but two JavaScript engines are wired in behind one small interface,
+each as a build of its own, so they can be compared as support grows:
+
+| Build | Engine | How to build |
+|---|---|---|
+| plain | none | `cargo build --release` |
+| QuickJS | [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (C, compiled from source into the binary; lightest on memory) | `cargo build --release --features js-quickjs` |
+| Brimstone | [Brimstone](https://github.com/Hans-Halverson/brimstone) (pure Rust; faster, uses more memory, not production-ready upstream) | `cd engines/brimstone && cargo build --release` |
+
+Neither needs anything installed to *run*. `lineal --version` says which engine a binary has, and
+`lineal --eval-js file.js` runs a script with it (a developer tool for now). The Brimstone build
+lives in its own package with its own lockfile and Rust toolchain pin, because it needs exact
+versions of some libraries; that keeps those pins away from the main build.
 
 ## Install
 
