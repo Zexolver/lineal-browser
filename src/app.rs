@@ -87,8 +87,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(client: crate::net::Http, tx: UnboundedSender<Msg>, search: String) -> App {
-        let engine = Engine::new(client.clone(), tx.clone());
+    pub fn new(
+        client: crate::net::Http,
+        tx: UnboundedSender<Msg>,
+        search: String,
+        js: Option<crate::js::Engine>,
+    ) -> App {
+        let engine = Engine::new(client.clone(), tx.clone()).with_js(js, false);
         App {
             client,
             tx,
@@ -249,7 +254,10 @@ impl App {
                 let req = request_from(options);
                 self.navigate(req);
             }
-            Msg::Redraw => self.dirty = true,
+            Msg::Redraw => {
+                self.engine.redraw_seen();
+                self.dirty = true;
+            }
         }
     }
 
@@ -293,6 +301,32 @@ impl App {
         self.page = Some(page);
         self.hover = None;
         self.dirty = true;
+        self.follow_script_navigation();
+    }
+
+    /// How long until the page's scripts want to run again (their timers).
+    pub fn script_wake(&self) -> Option<std::time::Duration> {
+        self.page.as_ref().and_then(|p| p.script_wake())
+    }
+
+    /// Runs the page's timers that are due. Returns whether the browser chrome changed.
+    pub fn run_scripts(&mut self) -> bool {
+        let Some(page) = &mut self.page else { return false };
+        page.tick_scripts();
+        let title = page.title();
+        let retitled = !title.is_empty() && title != self.title;
+        if retitled {
+            self.title = title;
+        }
+        self.follow_script_navigation();
+        retitled
+    }
+
+    /// A script set `location`: go there.
+    fn follow_script_navigation(&mut self) {
+        if let Some((url, replace)) = self.page.as_mut().and_then(|p| p.take_script_navigation()) {
+            self.load(Request::get(url), !replace, None);
+        }
     }
 
     fn save_scroll(&mut self) {

@@ -13,8 +13,8 @@ Built with [tokio](https://tokio.rs), [ratatui](https://ratatui.rs) and
 [Blitz](https://github.com/DioxusLabs/blitz) (Stylo + Taffy + Parley), plus rustls for HTTPS.
 Pure Rust apart from `ring`'s crypto.
 
-> **Status: early alpha.** Pages don't run JavaScript yet (the engines are in, see below), images
-> show as placeholders, one tab.
+> **Status: early alpha.** JavaScript is partly there in the builds that have an engine (inline scripts,
+> the DOM, events, timers; see below), images show as placeholders, one tab.
 
 ## Features
 
@@ -35,8 +35,11 @@ Pure Rust apart from `ring`'s crypto.
 
 ## JavaScript engines (work in progress)
 
-Pages don't run scripts yet, but two JavaScript engines are wired in behind one small interface,
-each as a build of its own, so they can be compared as support grows:
+Two JavaScript engines are wired in behind one small interface, each as a build of its own, so they
+can be compared as support grows. What pages see (`document`, elements, events, timers, URLs...) is
+written once, in JavaScript (`src/js/dom.js`), over a handful of calls into Rust, so both engines
+behave the same. So far: inline classic scripts, the DOM, events, custom elements, mutation observers
+and timers. Still to come: external scripts, modules, `fetch`, storage and WebSocket.
 
 | Build | Engine | How to build |
 |---|---|---|
@@ -44,8 +47,9 @@ each as a build of its own, so they can be compared as support grows:
 | QuickJS | [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (C, compiled from source into the binary; lightest on memory) | `cargo build --release --features js-quickjs` |
 | Brimstone | [Brimstone](https://github.com/Hans-Halverson/brimstone) (pure Rust; faster, uses more memory, not production-ready upstream) | `cd engines/brimstone && cargo build --release` |
 
-Neither needs anything installed to *run*. `lineal --version` says which engine a binary has, and
-`lineal --eval-js file.js` runs a script with it (a developer tool for now). The Brimstone build
+Neither needs anything installed to *run*. `lineal --version` says which engine a binary has,
+`lineal --eval-js file.js` runs a script with it, and `--dump --console` also prints what a page's
+scripts log. The Brimstone build
 lives in its own package with its own lockfile and Rust toolchain pin, because it needs exact
 versions of some libraries; that keeps those pins away from the main build.
 

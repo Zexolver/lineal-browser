@@ -10,14 +10,221 @@
 //!
 //! A plain build has no engine and no JavaScript at all.
 //!
-//! This is the first step: a runtime can evaluate scripts, keeps its globals between them, runs
-//! promise jobs, and scripts can call into Rust (`console.*`). Pages don't use it yet.
+//! An engine supplies very little: evaluating scripts, running promise jobs, and one native
+//! function, `__host(op, ...args)`, that passes simple values (numbers, strings, booleans) to
+//! Rust and back. Everything scripts see on top of that (`console`, `document`, events, timers)
+//! is written once, in JavaScript, in `dom.js`, and works the same on every engine.
 
 use std::cell::{Cell, RefCell};
 
 pub mod conformance;
 #[cfg(feature = "js-quickjs")]
 mod quickjs;
+
+/// The value kinds that cross between a script and Rust. Lists travel packed into strings.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+}
+
+impl Value {
+    pub fn num(&self) -> Option<f64> {
+        if let Value::Num(n) = self { Some(*n) } else { None }
+    }
+
+    pub fn str(&self) -> Option<&str> {
+        if let Value::Str(s) = self { Some(s) } else { None }
+    }
+
+    pub fn truthy(&self) -> bool {
+        match self {
+            Value::Undefined | Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Num(n) => *n != 0.0 && !n.is_nan(),
+            Value::Str(s) => !s.is_empty(),
+        }
+    }
+}
+
+/// What answers a script's host calls: the page it runs in.
+pub trait Host {
+    /// Performs host call `op`. An `Err` is thrown in the script as an exception.
+    fn call(&mut self, op: u32, args: &[Value]) -> Result<Value, String>;
+}
+
+macro_rules! host_ops {
+    ($($(#[$doc:meta])* $name:ident = $n:expr,)*) => {
+        /// The host calls, by number. `dom.js` gets the same table as `__OPS`.
+        pub mod op {
+            $($(#[$doc])* pub const $name: u32 = $n;)*
+        }
+        const OP_TABLE: &[(&str, u32)] = &[$((stringify!($name), $n)),*];
+    };
+}
+
+host_ops! {
+    /// `(level, text)`: one `console.*` line.
+    CONSOLE = 1,
+    /// `() -> ms`: time since the page started.
+    NOW = 2,
+    /// `(ms | -1)`: when the script next needs `__lineal.tick()`.
+    WAKE = 3,
+    /// `() -> href`: the page's address.
+    LOCATION = 4,
+    /// `(href, base | null) -> "href\nprotocol\nhost\nhostname\nport\npathname\nsearch\nhash\norigin\nusername\npassword" | null`
+    URL_PARSE = 5,
+    /// `(href, part, value) -> packed URL | null`: a URL with one component changed.
+    URL_SET = 6,
+    USER_AGENT = 7,
+    /// `() -> id | null`: the document node.
+    ROOT = 8,
+    /// `(url, replace)`: go to another page.
+    NAVIGATE = 9,
+    /// `(url, replace)`: change the address without loading (`history.pushState`).
+    SET_LOCATION = 10,
+
+    /// `(id) -> "1:h:div" | "3" | "8" | "9" | null`: node type, and for elements namespace + name.
+    NODE_INFO = 20,
+    PARENT = 21,
+    FIRST_CHILD = 22,
+    LAST_CHILD = 23,
+    NEXT_SIBLING = 24,
+    PREV_SIBLING = 25,
+    /// `(id) -> "3,4,5"`
+    CHILDREN = 26,
+    /// `(name, namespace key) -> id`
+    CREATE_ELEMENT = 30,
+    CREATE_TEXT = 31,
+    CREATE_COMMENT = 32,
+    /// `(parent, node, before | null)`
+    INSERT = 33,
+    /// `(node)`: detaches it from its parent.
+    REMOVE = 34,
+    /// `(node, deep) -> id`
+    CLONE = 35,
+    GET_ATTR = 40,
+    SET_ATTR = 41,
+    REMOVE_ATTR = 42,
+    /// `(id) -> "class href title"`
+    ATTR_NAMES = 43,
+    /// Text of a text or comment node.
+    GET_DATA = 44,
+    SET_DATA = 45,
+    TEXT_CONTENT = 46,
+    SET_TEXT_CONTENT = 47,
+    INNER_HTML = 48,
+    SET_INNER_HTML = 49,
+    OUTER_HTML = 50,
+    /// `(scope, selector) -> id | null`
+    QUERY = 51,
+    /// `(scope, selector) -> "3,4,5"`
+    QUERY_ALL = 52,
+    /// `(id, selector) -> bool`
+    MATCHES = 53,
+    BY_ID = 54,
+    /// `(id) -> "x,y,width,height"` relative to the viewport.
+    RECT = 55,
+    /// `() -> "width,height,scrollX,scrollY"`
+    VIEWPORT = 56,
+    /// What a form control currently holds.
+    GET_VALUE = 60,
+    SET_VALUE = 61,
+    GET_CHECKED = 62,
+    SET_CHECKED = 63,
+}
+
+/// The script every runtime starts with: the host-call table, then `dom.js`.
+pub fn bootstrap() -> String {
+    let table: Vec<String> = OP_TABLE.iter().map(|(name, n)| format!("{name}:{n}")).collect();
+    format!("globalThis.__OPS={{{}}};\n{}", table.join(","), include_str!("dom.js"))
+}
+
+/// URL host calls, the same for every host. `[href, protocol, host, hostname, port, pathname,
+/// search, hash, origin, username, password]` joined by newlines.
+pub fn pack_url(url: &url::Url) -> String {
+    let host = match (url.host_str(), url.port()) {
+        (Some(h), Some(p)) => format!("{h}:{p}"),
+        (Some(h), None) => h.to_owned(),
+        _ => String::new(),
+    };
+    [
+        url.as_str().to_owned(),
+        format!("{}:", url.scheme()),
+        host,
+        url.host_str().unwrap_or("").to_owned(),
+        url.port().map(|p| p.to_string()).unwrap_or_default(),
+        url.path().to_owned(),
+        url.query().filter(|q| !q.is_empty()).map(|q| format!("?{q}")).unwrap_or_default(),
+        url.fragment().filter(|f| !f.is_empty()).map(|f| format!("#{f}")).unwrap_or_default(),
+        url.origin().ascii_serialization(),
+        url.username().to_owned(),
+        url.password().unwrap_or("").to_owned(),
+    ]
+    .join("\n")
+}
+
+/// `URL_PARSE` and `URL_SET`.
+pub fn url_call(op: u32, args: &[Value]) -> Value {
+    let text = |i: usize| args.get(i).and_then(Value::str);
+    let parsed = match op {
+        op::URL_PARSE => match text(1) {
+            Some(base) => url::Url::parse(base).ok().and_then(|b| b.join(text(0)?).ok()),
+            None => text(0).and_then(|href| url::Url::parse(href).ok()),
+        },
+        _ => text(0).and_then(|href| url::Url::parse(href).ok()).and_then(|mut url| {
+            let value = text(2)?;
+            let ok = match text(1)? {
+                "protocol" => url.set_scheme(value.trim_end_matches(':')).is_ok(),
+                "host" => {
+                    url.set_host(Some(value.split(':').next()?)).is_ok()
+                        && value.split_once(':').is_none_or(|(_, p)| url.set_port(p.parse().ok()).is_ok())
+                }
+                "hostname" => url.set_host(Some(value)).is_ok(),
+                "port" => url.set_port(if value.is_empty() { None } else { value.parse().ok() }).is_ok(),
+                "pathname" => {
+                    url.set_path(value);
+                    true
+                }
+                "search" => {
+                    let q = value.trim_start_matches('?');
+                    url.set_query(if q.is_empty() { None } else { Some(q) });
+                    true
+                }
+                "hash" => {
+                    let f = value.trim_start_matches('#');
+                    url.set_fragment(if f.is_empty() { None } else { Some(f) });
+                    true
+                }
+                "username" => url.set_username(value).is_ok(),
+                "password" => url.set_password(if value.is_empty() { None } else { Some(value) }).is_ok(),
+                _ => false,
+            };
+            ok.then_some(url)
+        }),
+    };
+    parsed.map(|u| Value::Str(pack_url(&u))).unwrap_or(Value::Null)
+}
+
+/// Answers host calls for a script that runs outside any page (the engine checks do).
+struct NoPage(std::time::Instant);
+
+impl Host for NoPage {
+    fn call(&mut self, op: u32, args: &[Value]) -> Result<Value, String> {
+        Ok(match op {
+            op::NOW => Value::Num(self.0.elapsed().as_secs_f64() * 1000.0),
+            op::WAKE | op::NAVIGATE | op::SET_LOCATION => Value::Undefined,
+            op::LOCATION => Value::Str("about:blank".into()),
+            op::URL_PARSE | op::URL_SET => url_call(op, args),
+            op::USER_AGENT => Value::Str(crate::net::USER_AGENT.into()),
+            op::ROOT => Value::Null,
+            _ => return Err("this script has no page".into()),
+        })
+    }
+}
 
 /// Scripts get at most this much memory.
 pub const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
@@ -71,12 +278,54 @@ thread_local! {
     // Engine callbacks are plain function pointers, so what scripts hand to Rust is collected
     // per thread (a runtime never leaves the thread it was made on).
     static CONSOLE: RefCell<Vec<ConsoleLine>> = const { RefCell::new(Vec::new()) };
+    // The host of the script running right now; see `with_host`.
+    static HOST: Cell<Option<*mut (dyn Host + 'static)>> = const { Cell::new(None) };
     static IN_ENGINE: Cell<bool> = const { Cell::new(false) };
     static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// For engine backends: records one `console.*` call.
-pub fn console_push(level: &'static str, text: String) {
+/// Runs `f` (which evaluates scripts) with `host` answering their host calls.
+pub fn with_host<R>(host: &mut dyn Host, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<*mut (dyn Host + 'static)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOST.set(self.0);
+        }
+    }
+    // SAFETY: the pointer is only dereferenced by `host_call` on this thread while `f` runs,
+    // i.e. while the `&mut` borrow it came from is alive, and `Restore` removes it afterwards
+    // (also on unwinding). The lifetime is erased only to fit the thread-local's type.
+    let ptr: *mut (dyn Host + '_) = host;
+    let ptr: *mut (dyn Host + 'static) = unsafe { std::mem::transmute(ptr) };
+    let _restore = Restore(HOST.replace(Some(ptr)));
+    f()
+}
+
+/// For engine backends: what their native `__host` function does with the values it was given.
+pub fn host_call(op: u32, args: &[Value]) -> Result<Value, String> {
+    if op == op::CONSOLE {
+        let level = match args.first().and_then(Value::str) {
+            Some("info") => "info",
+            Some("warn") => "warn",
+            Some("error") => "error",
+            Some("debug") => "debug",
+            _ => "log",
+        };
+        console_push(level, args.get(1).and_then(Value::str).unwrap_or("").to_owned());
+        return Ok(Value::Undefined);
+    }
+    // Taken out while it runs, so a host call made from inside a host call cannot alias it.
+    let Some(ptr) = HOST.take() else {
+        thread_local!(static START: std::time::Instant = std::time::Instant::now());
+        return NoPage(START.with(|s| *s)).call(op, args);
+    };
+    // SAFETY: see `with_host`.
+    let result = unsafe { (*ptr).call(op, args) };
+    HOST.set(Some(ptr));
+    result
+}
+
+fn console_push(level: &'static str, text: String) {
     CONSOLE.with_borrow_mut(|c| {
         // A script logging in a loop must not eat the machine's memory.
         if c.len() < 10_000 {
@@ -125,6 +374,12 @@ mod tests {
     #[test]
     fn quickjs_passes_the_conformance_checks() {
         let failures = super::conformance::run(&super::quickjs::ENGINE);
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn quickjs_passes_the_dom_checks() {
+        let failures = super::conformance::run_pages(&super::quickjs::ENGINE);
         assert!(failures.is_empty(), "{failures:#?}");
     }
 }

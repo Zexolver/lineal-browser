@@ -104,3 +104,40 @@ fn printing(e: &Engine) -> Result<(), String> {
         &["1.5 true null undefined é👍 1,2,3 0"],
     )
 }
+
+/// The DOM checks: one page of scripted assertions (`tests/dom.html`) rendered with `engine`.
+/// Returns a description of each failure (empty = all pass).
+pub fn run_pages(engine: &Engine) -> Vec<String> {
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => return vec![format!("tokio: {e}")],
+    };
+    runtime.block_on(async {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let jar = match crate::profile::Profile::ephemeral().cookie_jar(crate::profile::DEFAULT_CONTAINER) {
+            Ok(jar) => jar,
+            Err(e) => return vec![e],
+        };
+        let cache = std::sync::Arc::new(crate::cache::HttpCache::disabled());
+        let blocker = std::sync::Arc::new(crate::blocker::Blocker::disabled());
+        let http = match crate::net::client(jar, cache, blocker) {
+            Ok(http) => http,
+            Err(e) => return vec![e.to_string()],
+        };
+        let pages = crate::engine::Engine::new(http, tx).with_js(Some(*engine), true);
+        take_console();
+        let url = url::Url::parse("https://lineal.test/dir/page.html?x=1").expect("static URL");
+        let mut page = pages.page(include_str!("tests/dom.html"), &url, 80, 24);
+        page.settle_scripts(5000.0);
+        let lines: Vec<String> = take_console().into_iter().map(|l| format!("[{}] {}", l.level, l.text)).collect();
+        let mut failures: Vec<String> =
+            lines.iter().filter(|l| l.contains("FAIL") || l.starts_with("[error]")).cloned().collect();
+        failures.extend(page.script_errors().iter().map(|e| format!("script error: {e}")));
+        match lines.iter().find_map(|l| l.strip_prefix("[log] DONE ")) {
+            // Fewer checks than the page has means part of it silently didn't run.
+            Some(count) if count.parse::<usize>().is_ok_and(|n| n >= 100) => {}
+            other => failures.push(format!("the page did not finish its checks (DONE line: {other:?})")),
+        }
+        failures
+    })
+}

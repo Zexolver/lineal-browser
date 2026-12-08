@@ -1,0 +1,320 @@
+<!doctype html>
+<html><head><title>DOM checks</title></head>
+<body>
+<div id="root" class="one two" data-user-id="42" title="T"><span id="s1">a</span><!--c--><span id="s2" class="x">b</span>tail</div>
+<ul id="list"><li>1</li><li class="pick">2</li><li>3</li></ul>
+<form id="form" action="/submit" method="post"><input id="in" name="q" value="initial"><input id="cb" type="checkbox" checked>
+<select id="sel"><option value="a">A</option><option value="b" selected>B</option></select><textarea id="ta">text</textarea>
+<button id="btn" onclick="window.inlineClicked = (window.inlineClicked || 0) + 1">go</button></form>
+<a id="link" href="/path/page?x=1#frag">link</a>
+<template id="tpl"><b>in template</b><i>second</i></template>
+<my-early data-n="1"></my-early>
+<script>
+"use strict";
+// Each check logs one line; the Rust side fails on any line starting with "FAIL".
+let count = 0;
+const eq = (name, got, want) => {
+  count++;
+  const g = typeof got === "object" && got !== null ? JSON.stringify(got) : String(got), w = typeof want === "object" && want !== null ? JSON.stringify(want) : String(want);
+  if (g !== w) console.log("FAIL " + name + ": got " + g + ", wanted " + w);
+};
+const section = (name, fn) => { try { fn(); } catch (e) { count++; console.log("FAIL " + name + " threw " + (e && e.name) + ": " + (e && e.message)); } };
+const $ = (id) => document.getElementById(id);
+
+section("tree", () => {
+  const root = $("root");
+  eq("nodeType", [root.nodeType, root.firstChild.nodeType, root.childNodes[1].nodeType, root.lastChild.nodeType, document.nodeType], [1, 1, 8, 3, 9]);
+  eq("names", [root.tagName, root.localName, root.nodeName, root.lastChild.nodeName, document.nodeName], ["DIV", "div", "DIV", "#text", "#document"]);
+  eq("childNodes", root.childNodes.length, 4);
+  eq("children", [root.children.length, root.childElementCount, root.firstElementChild.id, root.lastElementChild.id], [2, 2, "s1", "s2"]);
+  eq("siblings", [$("s1").nextSibling.nodeType, $("s1").nextElementSibling.id, $("s2").previousElementSibling.id, $("s1").previousSibling], [8, "s2", "s1", null]);
+  eq("parent", [$("s1").parentNode === root, $("s1").parentElement === root, document.documentElement.parentNode === document, document.parentNode], [true, true, true, null]);
+  eq("identity", [$("s1") === root.firstChild, document.querySelector("#s1") === $("s1"), root.children[0] === $("s1")], [true, true, true]);
+  eq("contains", [root.contains($("s1")), $("s1").contains(root), root.contains(root), document.contains(root)], [true, false, true, true]);
+  eq("document parts", [document.documentElement.tagName, document.head.tagName, document.body.tagName, document.title], ["HTML", "HEAD", "BODY", "DOM checks"]);
+  eq("isConnected", [root.isConnected, document.createElement("p").isConnected], [true, false]);
+  eq("text", [root.textContent, root.lastChild.data, root.childNodes[1].data, root.lastChild.nodeValue], ["abtail", "tail", "c", "tail"]);
+  eq("instanceof", [root instanceof HTMLDivElement, root instanceof HTMLElement, root instanceof Element, root instanceof Node, root instanceof EventTarget, root.lastChild instanceof Text], [true, true, true, true, true, true]);
+  eq("compareDocumentPosition", [$("s1").compareDocumentPosition($("s2")) & 4, $("s2").compareDocumentPosition($("s1")) & 2, root.compareDocumentPosition($("s1")) & 16], [4, 2, 16]);
+});
+
+section("mutation", () => {
+  const box = document.createElement("div");
+  document.body.appendChild(box);
+  const a = document.createElement("p"), b = document.createElement("p"), c = document.createTextNode("c");
+  a.id = "ma"; b.id = "mb";
+  eq("appendChild returns", box.appendChild(a) === a, true);
+  box.insertBefore(b, a);
+  box.append(c, "str", document.createComment("x"));
+  eq("order", Array.from(box.childNodes).map((n) => n.id || n.nodeName), ["mb", "ma", "#text", "#text", "#comment"]);
+  box.insertBefore(a, b); // moving an existing child
+  eq("moved", [box.firstChild.id, box.childNodes.length], ["ma", 5]);
+  box.removeChild(b);
+  eq("removed", [b.parentNode, box.childNodes.length, b.isConnected], [null, 4, false]);
+  box.replaceChild(b, a);
+  eq("replaced", [box.firstChild.id, a.parentNode], ["mb", null]);
+  box.prepend(a);
+  a.after("after-a"); a.before("before-a");
+  eq("before/after", Array.from(box.childNodes).slice(0, 3).map((n) => n.id || n.data), ["before-a", "ma", "after-a"]);
+  b.replaceWith(document.createElement("hr"), "txt");
+  eq("replaceWith", [box.querySelector("hr") !== null, b.parentNode], [true, null]);
+  a.remove();
+  eq("remove", a.parentNode, null);
+  box.textContent = "plain <not html>";
+  eq("textContent set", [box.childNodes.length, box.firstChild.nodeType, box.innerHTML], [1, 3, "plain &lt;not html&gt;"]);
+  box.replaceChildren(a, b);
+  eq("replaceChildren", box.children.length, 2);
+  let threw = "";
+  try { box.removeChild(document.createElement("i")); } catch (e) { threw = e.name; }
+  eq("removeChild of non-child", threw, "NotFoundError");
+  try { a.appendChild(box); threw = ""; } catch (e) { threw = e.name; }
+  eq("cycle", threw, "HierarchyRequestError");
+  box.remove();
+});
+
+section("html", () => {
+  const box = document.createElement("div");
+  box.innerHTML = '<p class="k">one <b>two</b></p><span>three</span>';
+  eq("innerHTML parsed", [box.children.length, box.firstChild.className, box.querySelector("b").textContent, box.textContent], [2, "k", "two", "one twothree"]);
+  eq("innerHTML read", box.innerHTML, '<p class="k">one <b>two</b></p><span>three</span>');
+  eq("outerHTML", box.lastChild.outerHTML, "<span>three</span>");
+  box.lastChild.insertAdjacentHTML("beforebegin", "<i>x</i>");
+  box.lastChild.insertAdjacentHTML("afterend", "<u>y</u>");
+  box.insertAdjacentHTML("afterbegin", "<em>first</em>");
+  box.insertAdjacentHTML("beforeend", "<s>last</s>");
+  eq("insertAdjacentHTML", Array.from(box.children).map((e) => e.localName), ["em", "p", "i", "span", "u", "s"]);
+  box.insertAdjacentText("beforeend", "<raw>");
+  eq("insertAdjacentText", box.lastChild.data, "<raw>");
+  const old = box.querySelector("p");
+  box.innerHTML = "";
+  eq("innerHTML empty", [box.childNodes.length, old.parentNode, old.textContent], [0, null, "one two"]);
+  const tr = document.createElement("table");
+  tr.innerHTML = "<tr><td>cell</td></tr>";
+  eq("table context", tr.querySelector("td").textContent, "cell");
+});
+
+section("attributes", () => {
+  const root = $("root");
+  eq("get", [root.getAttribute("class"), root.getAttribute("nope"), root.hasAttribute("title"), root.id, root.className, root.title], ["one two", null, true, "root", "one two", "T"]);
+  eq("names", root.getAttributeNames().sort(), ["class", "data-user-id", "id", "title"]);
+  root.setAttribute("Lang", "en");
+  eq("case", [root.getAttribute("lang"), root.lang], ["en", "en"]);
+  root.removeAttribute("lang");
+  eq("removed", root.hasAttribute("lang"), false);
+  eq("toggle", [root.toggleAttribute("hidden"), root.hidden, root.toggleAttribute("hidden"), root.hidden], [true, true, false, false]);
+  eq("classList", [root.classList.contains("one"), root.classList.length, root.classList.item(1)], [true, 2, "two"]);
+  root.classList.add("three", "one"); root.classList.remove("two");
+  eq("classList edit", [root.className, root.classList.toggle("four"), root.classList.toggle("four"), root.classList.replace("three", "3")], ["one three", true, false, true]);
+  eq("dataset", [root.dataset.userId, "userId" in root.dataset, root.dataset.missing], ["42", true, undefined]);
+  root.dataset.fooBar = "x";
+  eq("dataset set", [root.getAttribute("data-foo-bar"), Object.keys(root.dataset).sort()], ["x", ["fooBar", "userId"]]);
+  delete root.dataset.fooBar;
+  eq("dataset delete", root.hasAttribute("data-foo-bar"), false);
+  root.style.color = "red"; root.style.backgroundColor = "blue"; root.style.setProperty("--v", "1");
+  eq("style", [root.style.color, root.style.getPropertyValue("background-color"), root.getAttribute("style"), root.style.length], ["red", "blue", "color: red; background-color: blue; --v: 1", 3]);
+  root.style.color = ""; root.style.removeProperty("--v");
+  eq("style removed", root.style.cssText, "background-color: blue");
+  root.style.cssText = "";
+  eq("style cleared", root.hasAttribute("style"), false);
+  eq("attributes list", root.attributes.getNamedItem("id").value, "root");
+});
+
+section("queries", () => {
+  eq("querySelectorAll", [document.querySelectorAll("#list li").length, document.querySelectorAll("li.pick, #s2").length, $("list").querySelectorAll("li:nth-child(2)")[0].textContent], [3, 2, "2"]);
+  eq("querySelector miss", document.querySelector(".nothing"), null);
+  eq("matches", [$("s2").matches("span.x"), $("s2").matches("#root > span"), $("s2").matches("div")], [true, true, false]);
+  eq("closest", [$("s2").closest("div").id, $("s2").closest("span") === $("s2"), $("s2").closest("ul")], ["root", true, null]);
+  eq("getElementsBy", [document.getElementsByTagName("li").length, document.getElementsByClassName("pick").length, $("list").getElementsByTagName("*").length], [3, 1, 3]);
+  eq("NodeList", [document.querySelectorAll("li").item(5), typeof document.querySelectorAll("li").forEach, Array.isArray(Array.from($("list").children))], [null, "function", true]);
+  let threw = "";
+  try { document.querySelector("li["); } catch (e) { threw = "threw"; }
+  eq("bad selector", threw, "threw");
+  eq("scoped", $("list").querySelector("ul li"), $("list").firstElementChild);
+});
+
+section("fragments and clones", () => {
+  const frag = document.createDocumentFragment();
+  frag.appendChild(document.createElement("i")).textContent = "1";
+  frag.append(document.createElement("b"), "text");
+  eq("fragment", [frag.nodeType, frag.childNodes.length, frag.firstChild.parentNode === frag, frag.querySelector("b") !== null, frag.children.length], [11, 3, true, true, 2]);
+  const host = document.createElement("div");
+  host.appendChild(frag);
+  eq("fragment moved", [host.childNodes.length, frag.childNodes.length, host.firstChild.parentNode === host], [3, 0, true]);
+  const deep = $("root").cloneNode(true), shallow = $("root").cloneNode(false);
+  eq("clone", [deep.childNodes.length, shallow.childNodes.length, deep.id, deep === $("root"), deep.parentNode, deep.firstChild !== $("s1")], [4, 0, "root", false, null, true]);
+  eq("text clone", $("root").lastChild.cloneNode().data, "tail");
+  const tpl = $("tpl");
+  eq("template", [tpl.content.nodeType, tpl.content.childNodes.length, tpl.content.firstChild.textContent, tpl.content.cloneNode(true).children.length], [11, 2, "in template", 2]);
+  const t = document.createTextNode("hello world");
+  host.appendChild(t);
+  const rest = t.splitText(5);
+  eq("splitText", [t.data, rest.data, t.nextSibling === rest, t.length], ["hello", " world", true, 5]);
+});
+
+section("events", () => {
+  const outer = document.createElement("div"), inner = document.createElement("button");
+  outer.appendChild(inner); document.body.appendChild(outer);
+  const seen = [];
+  const mark = (tag) => (e) => seen.push(tag + ":" + e.eventPhase + (e.target === inner ? "" : "?") + (e.currentTarget === (tag[0] === "o" ? outer : tag[0] === "i" ? inner : tag[0] === "d" ? document : window) ? "" : "!"));
+  outer.addEventListener("click", mark("oc"), true); outer.addEventListener("click", mark("ob"));
+  inner.addEventListener("click", mark("i"));
+  document.addEventListener("click", mark("d")); window.addEventListener("click", mark("w"));
+  inner.click();
+  eq("capture, target, bubble", seen, ["oc:1", "i:2", "ob:3", "d:3", "w:3"]);
+  seen.length = 0;
+  const stopper = (e) => e.stopPropagation();
+  inner.addEventListener("click", stopper);
+  inner.click();
+  eq("stopPropagation", seen, ["oc:1", "i:2"]);
+  inner.removeEventListener("click", stopper);
+  let n = 0;
+  const once = () => n++;
+  inner.addEventListener("x", once, { once: true }); inner.addEventListener("x", once, { once: true });
+  inner.dispatchEvent(new Event("x")); inner.dispatchEvent(new Event("x"));
+  eq("once + duplicate listeners", n, 1);
+  inner.addEventListener("y", (e) => e.preventDefault());
+  eq("preventDefault", [inner.dispatchEvent(new Event("y", { cancelable: true })), inner.dispatchEvent(new Event("y"))], [false, true]);
+  seen.length = 0;
+  outer.addEventListener("nobubble", () => seen.push("outer"));
+  inner.dispatchEvent(new Event("nobubble"));
+  eq("non-bubbling", seen, []);
+  const order = [];
+  inner.addEventListener("z", (e) => { order.push(1); e.stopImmediatePropagation(); }); inner.addEventListener("z", () => order.push(2));
+  inner.dispatchEvent(new Event("z"));
+  eq("stopImmediatePropagation", order, [1]);
+  inner.onclick = () => seen.push("prop");
+  seen.length = 0; inner.click();
+  eq("on-property", seen.includes("prop"), true);
+  $("btn").click(); $("btn").click();
+  eq("inline handler attribute", window.inlineClicked, 2);
+  const ce = new CustomEvent("c", { detail: { a: 1 }, bubbles: true });
+  eq("CustomEvent", [ce.detail.a, ce.bubbles, ce.type, ce instanceof Event], [1, true, "c", true]);
+  const ctl = new AbortController(); let aborted = 0;
+  ctl.signal.addEventListener("abort", () => aborted++);
+  inner.addEventListener("sig", () => aborted += 10, { signal: ctl.signal });
+  ctl.abort(); ctl.abort(); inner.dispatchEvent(new Event("sig"));
+  eq("AbortController", [aborted, ctl.signal.aborted, ctl.signal.reason.name], [1, true, "AbortError"]);
+  let listenerError = 0;
+  const prev = window.onerror; window.onerror = () => { listenerError++; return true; };
+  inner.addEventListener("boom", () => { throw new Error("in listener"); }); inner.addEventListener("boom", () => listenerError += 10);
+  inner.dispatchEvent(new Event("boom"));
+  window.onerror = prev;
+  eq("a throwing listener doesn't stop the rest", listenerError, 11);
+  outer.remove();
+});
+
+section("forms", () => {
+  eq("values", [$("in").value, $("in").name, $("in").type, $("ta").value, $("sel").value, $("sel").selectedIndex, $("cb").checked, $("cb").type], ["initial", "q", "text", "text", "b", 1, true, "checkbox"]);
+  $("in").value = "typed"; $("cb").checked = false; $("sel").value = "a";
+  eq("after set", [$("in").value, $("cb").checked, $("sel").value, $("sel").selectedOptions.length], ["typed", false, "a", 1]);
+  eq("form", [$("in").form === $("form"), $("form").elements.length >= 5, $("form").method, $("form").action.endsWith("/submit"), $("btn").type], [true, true, "post", true, "submit"]);
+  $("in").disabled = true;
+  eq("boolean reflection", [$("in").hasAttribute("disabled"), $("in").disabled], [true, true]);
+  const link = $("link");
+  eq("anchor", [link.pathname, link.search, link.hash, link.getAttribute("href"), /^\w+:/.test(link.href)], ["/path/page", "?x=1", "#frag", "/path/page?x=1#frag", true]);
+});
+
+section("urls and encodings", () => {
+  const u = new URL("https://user:pw@example.org:8080/a/b/../c?x=1&y=2#top");
+  eq("URL parts", [u.protocol, u.host, u.hostname, u.port, u.pathname, u.search, u.hash, u.origin, u.username], ["https:", "example.org:8080", "example.org", "8080", "/a/c", "?x=1&y=2", "#top", "https://example.org:8080", "user"]);
+  u.searchParams.set("x", "a b"); u.searchParams.append("z", "é&");
+  eq("searchParams write-through", u.href, "https://user:pw@example.org:8080/a/c?x=a+b&y=2&z=%C3%A9%26#top");
+  u.pathname = "/new"; u.hash = "";
+  eq("URL setters", u.href, "https://user:pw@example.org:8080/new?x=a+b&y=2&z=%C3%A9%26");
+  eq("relative", [new URL("../x", "https://e.org/a/b/c").href, new URL("//o.org/p", "https://e.org").href, URL.canParse("nope"), URL.canParse("/x", "https://e.org")], ["https://e.org/a/x", "https://o.org/p", false, true]);
+  let threw = ""; try { new URL("not a url"); } catch (e) { threw = e.name; }
+  eq("invalid URL", threw, "TypeError");
+  const p = new URLSearchParams("a=1&b=two+words&a=3&c=%26");
+  eq("URLSearchParams", [p.get("a"), p.getAll("a"), p.get("b"), p.get("c"), p.has("d"), [...p.keys()].join(), p.toString()], ["1", ["1", "3"], "two words", "&", false, "a,b,a,c", "a=1&b=two+words&a=3&c=%26"]);
+  eq("URLSearchParams from object", new URLSearchParams({ q: "x y", n: 1 }).toString(), "q=x+y&n=1");
+  const bytes = new TextEncoder().encode("aé👍");
+  eq("TextEncoder", Array.from(bytes), [97, 195, 169, 240, 159, 145, 141]);
+  eq("TextDecoder", [new TextDecoder().decode(bytes), new TextDecoder().decode(new Uint8Array([0xff, 65]))], ["aé👍", "�A"]);
+  eq("base64", [btoa("hello!"), atob("aGVsbG8h"), btoa(""), atob("YQ==")], ["aGVsbG8h", "hello!", "", "a"]);
+  const original = { a: [1, { b: new Date(5) }], m: new Map([[1, new Set([2])]]) }; original.self = original;
+  const copy = structuredClone(original);
+  eq("structuredClone", [copy !== original, copy.a[1] !== original.a[1], copy.a[1].b.getTime(), copy.m.get(1).has(2), copy.self === copy], [true, true, 5, true, true]);
+  eq("CSS.escape", [CSS.escape("a.b"), CSS.escape("1a")], ["a\\.b", "\\31 a"]);
+});
+
+section("window", () => {
+  eq("globals", [window === globalThis, self === window, window.document === document, document.defaultView === window, typeof navigator.userAgent, window.top === window], [true, true, true, true, "string", true]);
+  eq("location", [location.href === document.URL, typeof location.pathname, location.toString() === location.href, typeof window.innerWidth, window.innerWidth > 0], [true, "string", true, "number", true]);
+  eq("matchMedia", [matchMedia("(min-width: 1px)").matches, matchMedia("(max-width: 1px)").matches, typeof matchMedia("x").addEventListener], [true, false, "function"]);
+  eq("getComputedStyle", typeof getComputedStyle(document.body).getPropertyValue("color"), "string");
+  localStorage.setItem("k", 5); sessionStorage.x = "y";
+  eq("storage", [localStorage.getItem("k"), localStorage.k, localStorage.length, localStorage.getItem("none"), sessionStorage.getItem("x"), Object.keys(localStorage)], ["5", "5", 1, null, "y", ["k"]]);
+  localStorage.removeItem("k");
+  eq("storage removed", localStorage.length, 0);
+  eq("measure", [typeof $("root").getBoundingClientRect().width, $("root").getBoundingClientRect().width > 0, typeof $("root").offsetHeight], ["number", true, "number"]);
+  eq("performance", [typeof performance.now(), performance.now() >= 0], ["number", true]);
+  eq("readyState in script", document.readyState, "loading");
+  eq("currentScript", document.currentScript && document.currentScript.tagName, "SCRIPT");
+});
+
+section("custom elements", () => {
+  const log = [];
+  class MyEarly extends HTMLElement {
+    static get observedAttributes() { return ["data-n"]; }
+    constructor() { super(); this.built = true; log.push("ctor " + this.localName); }
+    connectedCallback() { log.push("connected"); this.textContent = "upgraded"; }
+    disconnectedCallback() { log.push("disconnected"); }
+    attributeChangedCallback(name, old, value) { log.push(name + ":" + old + ">" + value); }
+    hello() { return "hi"; }
+  }
+  customElements.define("my-early", MyEarly);
+  const early = document.querySelector("my-early");
+  eq("upgrade of parsed element", [early instanceof MyEarly, early.built, early.hello(), early.textContent, log], [true, true, "hi", "upgraded", ["ctor my-early", "data-n:null>1", "connected"]]);
+  log.length = 0;
+  const made = document.createElement("my-early");
+  eq("createElement", [made instanceof MyEarly, made.built, log], [true, true, ["ctor my-early"]]);
+  made.setAttribute("data-n", "2"); made.setAttribute("other", "x");
+  document.body.appendChild(made); made.remove();
+  eq("reactions", log, ["ctor my-early", "data-n:null>2", "connected", "disconnected"]);
+  log.length = 0;
+  const viaNew = new MyEarly();
+  eq("new", [viaNew.localName, viaNew instanceof HTMLElement, viaNew.built], ["my-early", true, true]);
+  const holder = document.createElement("div");
+  holder.innerHTML = "<my-early></my-early>";
+  eq("innerHTML upgrade", holder.firstChild instanceof MyEarly, true);
+  eq("registry", [customElements.get("my-early") === MyEarly, customElements.get("none"), customElements.getName(MyEarly)], [true, undefined, "my-early"]);
+  let later = "";
+  customElements.whenDefined("my-late").then(() => { later = "defined"; });
+  customElements.define("my-late", class extends HTMLElement {});
+  window.__late = () => later;
+});
+
+// Things that finish later: checked from the load event and from timers.
+const mutations = [];
+const observer = new MutationObserver((records) => { for (const r of records) mutations.push(r.type + (r.attributeName ? ":" + r.attributeName + "=" + r.oldValue : "") + (r.addedNodes.length ? "+" + r.addedNodes.length : "") + (r.removedNodes.length ? "-" + r.removedNodes.length : "")); });
+const watched = document.createElement("div");
+document.body.appendChild(watched);
+observer.observe(watched, { childList: true, attributes: true, attributeOldValue: true, subtree: true, characterData: true });
+watched.setAttribute("a", "1"); watched.setAttribute("a", "2");
+const child = watched.appendChild(document.createElement("i"));
+child.appendChild(document.createTextNode("t")).data = "u";
+child.remove();
+eq("observer is asynchronous", mutations.length, 0);
+
+const timeline = [];
+setTimeout(() => timeline.push("t20"), 20);
+setTimeout(() => timeline.push("t0"), 0);
+const cancelled = setTimeout(() => timeline.push("cancelled"), 5); clearTimeout(cancelled);
+let ticks = 0; const interval = setInterval(() => { timeline.push("i" + ++ticks); if (ticks === 2) clearInterval(interval); }, 30);
+setTimeout((a, b) => timeline.push("args:" + a + b), 10, "x", "y");
+queueMicrotask(() => timeline.push("micro"));
+requestAnimationFrame((t) => timeline.push("raf:" + typeof t));
+const channel = new MessageChannel(); channel.port2.onmessage = (e) => timeline.push("port:" + e.data.v); channel.port1.postMessage({ v: 9 });
+document.addEventListener("DOMContentLoaded", () => timeline.push("dcl:" + document.readyState));
+window.addEventListener("load", () => timeline.push("load:" + document.readyState));
+history.pushState({ page: 2 }, "", "?pushed=1");
+eq("pushState", [location.search, history.state.page], ["?pushed=1", 2]);
+
+setTimeout(() => {
+  eq("MutationObserver records", mutations, ["attributes:a=null", "attributes:a=1", "childList+1", "childList+1", "characterData", "childList-1"]);
+  eq("order of async work", timeline, ["micro", "dcl:interactive", "load:complete", "t0", "port:9", "args:xy", "t20", "i1", "raf:number", "i2"]);
+  eq("whenDefined", window.__late(), "defined");
+  console.log("DONE " + count);
+}, 200);
+</script>
+</body></html>

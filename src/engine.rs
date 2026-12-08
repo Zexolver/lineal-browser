@@ -21,6 +21,7 @@ use url::Url;
 
 use crate::app::Msg;
 use crate::paint::{CELL_H, CELL_W, Grid, Painter, RowMap};
+use crate::script::Scripting;
 
 /// The monospace font every page is drawn with, so text lands exactly on the character grid.
 const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/DejaVuSansMono.ttf");
@@ -40,6 +41,10 @@ pub struct Engine {
     nav: Arc<Nav>,
     shell: Arc<Shell>,
     ua_css: String,
+    /// The JavaScript engine pages run their scripts with, if this build has one.
+    js: Option<crate::js::Engine>,
+    /// `--dump`: scripts see a clock that only moves when the page is told to wait.
+    virtual_clock: bool,
 }
 
 impl Engine {
@@ -129,9 +134,27 @@ impl Engine {
                 cache: Arc::new(Mutex::new(HashMap::new())),
             }),
             nav: Arc::new(Nav { tx: tx.clone() }),
-            shell: Arc::new(Shell { tx }),
+            shell: Arc::new(Shell { tx, queued: std::sync::atomic::AtomicBool::new(false) }),
             ua_css,
+            js: None,
+            virtual_clock: false,
         }
+    }
+
+    /// Makes pages run their scripts with `js` (see [`Engine::page`]).
+    pub fn with_js(mut self, js: Option<crate::js::Engine>, virtual_clock: bool) -> Engine {
+        if js.is_some() {
+            // With scripts running, the fallback content for "no JavaScript" must not show.
+            self.ua_css += " noscript { display: none !important; }";
+        }
+        self.js = js;
+        self.virtual_clock = virtual_clock;
+        self
+    }
+
+    /// The app got the redraw request; later changes may ask again.
+    pub fn redraw_seen(&self) {
+        self.shell.queued.store(false, Ordering::Relaxed);
     }
 
     /// Subresource fetches still in flight.
@@ -150,11 +173,14 @@ impl Engine {
             navigation_provider: Some(self.nav.clone()),
             shell_provider: Some(self.shell.clone()),
             font_ctx: Some(self.font_ctx.clone()),
+            // Lets scripts parse HTML into the page (`innerHTML`).
+            html_parser_provider: Some(Arc::new(blitz_html::HtmlProvider)),
             ..Default::default()
         };
         let mut doc = HtmlDocument::from_html(html, config);
         doc.resolve(0.0);
-        let mut page = Page { doc, painter: Painter::default(), map: RowMap::default(), cols, rows };
+        let script = self.js.as_ref().and_then(|js| Scripting::start(js, &mut doc, url, self.virtual_clock));
+        let mut page = Page { doc, painter: Painter::default(), map: RowMap::default(), cols, rows, script };
         if let Some(fragment) = url.fragment() {
             page.doc.scroll_to_fragment(fragment);
         }
@@ -174,9 +200,40 @@ pub struct Page {
     map: RowMap,
     cols: usize,
     rows: usize,
+    /// The page's JavaScript world, when this build runs scripts.
+    script: Option<Scripting>,
 }
 
 impl Page {
+    /// Runs the page's timers that are due.
+    pub fn tick_scripts(&mut self) {
+        if let Some(script) = &mut self.script {
+            script.tick(&mut self.doc);
+        }
+    }
+
+    /// For `--dump`: lets `ms` of page time pass, running timers as they come due.
+    pub fn settle_scripts(&mut self, ms: f64) {
+        if let Some(script) = &mut self.script {
+            script.settle(&mut self.doc, ms);
+        }
+    }
+
+    /// How long until the page's timers next need [`Page::tick_scripts`].
+    pub fn script_wake(&self) -> Option<std::time::Duration> {
+        self.script.as_ref().and_then(|s| s.next_wake())
+    }
+
+    /// Where a script asked to go (`location = ...`), and whether that replaces this page in history.
+    pub fn take_script_navigation(&mut self) -> Option<(Url, bool)> {
+        self.script.as_mut().and_then(|s| s.take_navigation())
+    }
+
+    /// Uncaught errors from the page's scripts so far.
+    pub fn script_errors(&self) -> &[String] {
+        self.script.as_ref().map(|s| s.errors.as_slice()).unwrap_or(&[])
+    }
+
     pub fn title(&self) -> String {
         self.doc
             .find_title_node()
@@ -736,11 +793,17 @@ impl NavigationProvider for Nav {
 
 struct Shell {
     tx: UnboundedSender<Msg>,
+    /// A redraw request is on its way to the app and hasn't been seen yet.
+    queued: std::sync::atomic::AtomicBool,
 }
 
 impl ShellProvider for Shell {
     fn request_redraw(&self) {
-        let _ = self.tx.send(Msg::Redraw);
+        // A script can change the page thousands of times in a row; one request is enough until
+        // the app has seen it (see `Engine::redraw_seen`).
+        if !self.queued.swap(true, Ordering::Relaxed) {
+            let _ = self.tx.send(Msg::Redraw);
+        }
     }
 }
 

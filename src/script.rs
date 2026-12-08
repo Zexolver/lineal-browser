@@ -1,0 +1,578 @@
+//! Scripts in a page: answers the host calls of `js/dom.js` against the Blitz document, and runs
+//! the page's scripts.
+//!
+//! Nodes are known to scripts by their Blitz node id. Nodes a script removes are detached, never
+//! dropped: a script may still hold them, and a dropped id could be reused by a different node.
+
+use std::time::Instant;
+
+use blitz_dom::{BaseDocument, LocalName, NodeData, NodeId, QualName, ns};
+use url::Url;
+
+use crate::js::{self, JsError, Value, op};
+
+/// What survives between host calls.
+struct State {
+    url: Url,
+    started: Instant,
+    /// Set in `--dump`: time only moves when the page is told to wait, so output is repeatable.
+    virtual_now: Option<f64>,
+    /// When (ms on the page clock) the script wants its timers run next.
+    wake: Option<f64>,
+    /// Where a script asked to go, and whether that replaces the current history entry.
+    navigate: Option<(Url, bool)>,
+    /// A mutation happened since layout was last computed.
+    stale_layout: bool,
+}
+
+impl State {
+    fn now(&self) -> f64 {
+        self.virtual_now.unwrap_or_else(|| self.started.elapsed().as_secs_f64() * 1000.0)
+    }
+}
+
+/// A page's JavaScript world.
+pub struct Scripting {
+    rt: Box<dyn js::Runtime>,
+    state: State,
+    /// Uncaught errors from the page's scripts (also in the console).
+    pub errors: Vec<String>,
+}
+
+struct PageHost<'a> {
+    doc: &'a mut BaseDocument,
+    state: &'a mut State,
+}
+
+/// Node ids are 64-bit (slot + version); every id Blitz hands out so far fits a script number
+/// exactly (it would take millions of reuses of one slot not to).
+fn node_id(n: f64) -> Option<NodeId> {
+    (n >= 0.0 && n.fract() == 0.0 && n < 9_007_199_254_740_992.0).then(|| NodeId::from_u64(n as u64))
+}
+
+fn id_arg(args: &[Value], i: usize) -> Result<NodeId, String> {
+    args.get(i).and_then(Value::num).and_then(node_id).ok_or_else(|| "host call: expected a node".to_string())
+}
+
+fn str_arg(args: &[Value], i: usize) -> Result<&str, String> {
+    args.get(i).and_then(Value::str).ok_or_else(|| "host call: expected a string".to_string())
+}
+
+fn num(id: NodeId) -> Value {
+    Value::Num(id.as_u64() as f64)
+}
+
+fn node_value(id: Option<NodeId>) -> Value {
+    id.map(num).unwrap_or(Value::Null)
+}
+
+fn pack(ids: impl IntoIterator<Item = NodeId>) -> Value {
+    Value::Str(ids.into_iter().map(|id| id.as_u64().to_string()).collect::<Vec<_>>().join(","))
+}
+
+fn attr_name(name: &str) -> QualName {
+    QualName::new(None, ns!(), LocalName::from(name))
+}
+
+impl PageHost<'_> {
+    fn node(&self, id: NodeId) -> Result<&blitz_dom::Node, String> {
+        self.doc.get_node(id).ok_or_else(|| "host call: no such node".to_string())
+    }
+
+    fn sibling(&self, id: NodeId, step: isize) -> Result<Value, String> {
+        let Some(parent) = self.node(id)?.parent else { return Ok(Value::Null) };
+        let children = &self.node(parent)?.children;
+        let at = children.iter().position(|c| *c == id).map(|i| i as isize + step);
+        Ok(node_value(at.filter(|i| *i >= 0).and_then(|i| children.get(i as usize).copied())))
+    }
+
+    /// Detaches every child (see the module note on why nothing is dropped).
+    fn detach_children(&mut self, id: NodeId) -> Result<(), String> {
+        let children = self.node(id)?.children.clone();
+        let mut mutator = self.doc.mutate();
+        for child in children {
+            mutator.remove_node(child);
+        }
+        Ok(())
+    }
+
+    fn selector_error(selector: &str) -> String {
+        format!("'{selector}' is not a valid selector")
+    }
+}
+
+impl js::Host for PageHost<'_> {
+    fn call(&mut self, op: u32, args: &[Value]) -> Result<Value, String> {
+        Ok(match op {
+            op::NOW => Value::Num(self.state.now()),
+            op::WAKE => {
+                let delay = args.first().and_then(Value::num).unwrap_or(-1.0);
+                self.state.wake = (delay >= 0.0).then(|| self.state.now() + delay);
+                Value::Undefined
+            }
+            op::LOCATION => Value::Str(self.state.url.to_string()),
+            op::URL_PARSE | op::URL_SET => js::url_call(op, args),
+            op::USER_AGENT => Value::Str(crate::net::USER_AGENT.into()),
+            op::ROOT => num(self.doc.root_node().id),
+            op::NAVIGATE | op::SET_LOCATION => {
+                let Ok(target) = self.state.url.join(str_arg(args, 0)?) else {
+                    return Err("Invalid URL".into());
+                };
+                if op == op::SET_LOCATION {
+                    // (`file:` origins are opaque and never equal, hence the comparison by parts.)
+                    let site =
+                        |u: &Url| (u.scheme().to_owned(), u.host_str().map(str::to_owned), u.port_or_known_default());
+                    if site(&target) != site(&self.state.url) {
+                        return Err("history: the new URL must be of the same origin".into());
+                    }
+                    self.state.url = target;
+                } else {
+                    self.state.navigate = Some((target, args.get(1).is_some_and(Value::truthy)));
+                }
+                Value::Undefined
+            }
+
+            op::NODE_INFO => match self.doc.get_node(id_arg(args, 0)?).map(|n| &n.data) {
+                Some(NodeData::Element(el)) => {
+                    let space = if el.name.ns == ns!(svg) {
+                        's'
+                    } else if el.name.ns == ns!(mathml) {
+                        'm'
+                    } else {
+                        'h'
+                    };
+                    Value::Str(format!("1:{space}:{}", el.name.local))
+                }
+                Some(NodeData::Text(_)) => Value::Str("3".into()),
+                Some(NodeData::Comment { .. }) => Value::Str("8".into()),
+                Some(NodeData::Document(_)) => Value::Str("9".into()),
+                _ => Value::Null,
+            },
+            op::PARENT => node_value(self.node(id_arg(args, 0)?)?.parent),
+            op::FIRST_CHILD => node_value(self.node(id_arg(args, 0)?)?.children.first().copied()),
+            op::LAST_CHILD => node_value(self.node(id_arg(args, 0)?)?.children.last().copied()),
+            op::NEXT_SIBLING => self.sibling(id_arg(args, 0)?, 1)?,
+            op::PREV_SIBLING => self.sibling(id_arg(args, 0)?, -1)?,
+            op::CHILDREN => pack(self.node(id_arg(args, 0)?)?.children.iter().copied()),
+
+            op::CREATE_ELEMENT => {
+                let space = match args.get(1).and_then(Value::str) {
+                    Some("s") => ns!(svg),
+                    Some("m") => ns!(mathml),
+                    _ => ns!(html),
+                };
+                let name = QualName::new(None, space, LocalName::from(str_arg(args, 0)?));
+                num(self.doc.mutate().create_element(name, Vec::new()))
+            }
+            op::CREATE_TEXT => num(self.doc.mutate().create_text_node(str_arg(args, 0)?)),
+            op::CREATE_COMMENT => num(self.doc.mutate().create_comment_node(str_arg(args, 0)?)),
+            op::INSERT => {
+                let (parent, node) = (id_arg(args, 0)?, id_arg(args, 1)?);
+                self.node(parent)?;
+                self.node(node)?;
+                self.state.stale_layout = true;
+                match args.get(2).and_then(Value::num).and_then(node_id) {
+                    Some(before) => {
+                        if self.node(before)?.parent != Some(parent) {
+                            return Err("The reference node is not a child of this node".into());
+                        }
+                        self.doc.mutate().insert_nodes_before(before, &[node]);
+                    }
+                    None => self.doc.mutate().append_children(parent, &[node]),
+                }
+                Value::Undefined
+            }
+            op::REMOVE => {
+                let node = id_arg(args, 0)?;
+                self.node(node)?;
+                self.state.stale_layout = true;
+                self.doc.mutate().remove_node(node);
+                Value::Undefined
+            }
+            op::CLONE => {
+                let id = id_arg(args, 0)?;
+                let deep = args.get(1).is_some_and(Value::truthy);
+                let copy = match &self.node(id)?.data {
+                    NodeData::Element(_) if deep => self.doc.mutate().deep_clone_node(id),
+                    NodeData::Element(el) => {
+                        let (name, attrs) = (el.name.clone(), el.attrs().to_vec());
+                        self.doc.mutate().create_element(name, attrs)
+                    }
+                    NodeData::Text(text) => {
+                        let content = text.content.clone();
+                        self.doc.mutate().create_text_node(&content)
+                    }
+                    NodeData::Comment { contents } => {
+                        let contents = contents.clone();
+                        self.doc.mutate().create_comment_node(&contents)
+                    }
+                    _ => return Err("This node cannot be cloned".into()),
+                };
+                num(copy)
+            }
+
+            op::GET_ATTR => {
+                let name = LocalName::from(str_arg(args, 1)?);
+                self.node(id_arg(args, 0)?)?.attr(name).map(|v| Value::Str(v.to_owned())).unwrap_or(Value::Null)
+            }
+            op::SET_ATTR => {
+                let id = id_arg(args, 0)?;
+                self.node(id)?;
+                self.state.stale_layout = true;
+                self.doc.mutate().set_attribute(id, attr_name(str_arg(args, 1)?), str_arg(args, 2)?);
+                Value::Undefined
+            }
+            op::REMOVE_ATTR => {
+                let id = id_arg(args, 0)?;
+                self.node(id)?;
+                self.state.stale_layout = true;
+                self.doc.mutate().clear_attribute(id, attr_name(str_arg(args, 1)?));
+                Value::Undefined
+            }
+            op::ATTR_NAMES => {
+                let names: Vec<&str> =
+                    self.node(id_arg(args, 0)?)?.attrs().unwrap_or(&[]).iter().map(|a| &*a.name.local).collect();
+                Value::Str(names.join(" "))
+            }
+            op::GET_DATA => match &self.node(id_arg(args, 0)?)?.data {
+                NodeData::Text(text) => Value::Str(text.content.clone()),
+                NodeData::Comment { contents } => Value::Str(contents.clone()),
+                _ => Value::Str(String::new()),
+            },
+            op::SET_DATA => {
+                let (id, text) = (id_arg(args, 0)?, str_arg(args, 1)?);
+                if matches!(self.node(id)?.data, NodeData::Comment { .. }) {
+                    if let Some(node) = self.doc.get_node_mut(id) {
+                        node.data = NodeData::Comment { contents: text.to_owned() };
+                    }
+                } else {
+                    self.state.stale_layout = true;
+                    self.doc.mutate().set_node_text(id, text);
+                }
+                Value::Undefined
+            }
+            op::TEXT_CONTENT => Value::Str(self.node(id_arg(args, 0)?)?.text_content()),
+            op::SET_TEXT_CONTENT => {
+                let (id, text) = (id_arg(args, 0)?, str_arg(args, 1)?);
+                self.detach_children(id)?;
+                self.state.stale_layout = true;
+                if !text.is_empty() {
+                    let mut mutator = self.doc.mutate();
+                    let child = mutator.create_text_node(text);
+                    mutator.append_children(id, &[child]);
+                }
+                Value::Undefined
+            }
+            op::INNER_HTML => {
+                let mut html = String::new();
+                let node = self.node(id_arg(args, 0)?)?;
+                let raw = node.element_data().is_some_and(|el| RAW_TEXT.contains(&&*el.name.local));
+                for child in &node.children {
+                    serialize(self.doc, *child, raw, &mut html);
+                }
+                Value::Str(html)
+            }
+            op::SET_INNER_HTML => {
+                let (id, html) = (id_arg(args, 0)?, str_arg(args, 1)?);
+                self.detach_children(id)?;
+                self.state.stale_layout = true;
+                self.doc.mutate().set_inner_html(id, html);
+                Value::Undefined
+            }
+            op::OUTER_HTML => {
+                let id = id_arg(args, 0)?;
+                self.node(id)?;
+                let mut html = String::new();
+                serialize(self.doc, id, false, &mut html);
+                Value::Str(html)
+            }
+
+            op::QUERY => {
+                let (scope, selector) = (id_arg(args, 0)?, str_arg(args, 1)?);
+                self.node(scope)?;
+                node_value(self.doc.query_selector_in(scope, selector).map_err(|_| Self::selector_error(selector))?)
+            }
+            op::QUERY_ALL => {
+                let (scope, selector) = (id_arg(args, 0)?, str_arg(args, 1)?);
+                self.node(scope)?;
+                pack(self.doc.query_selector_all_in(scope, selector).map_err(|_| Self::selector_error(selector))?)
+            }
+            op::MATCHES => {
+                let (id, selector) = (id_arg(args, 0)?, str_arg(args, 1)?);
+                self.node(id)?;
+                Value::Bool(self.doc.matches_selector(id, selector).map_err(|_| Self::selector_error(selector))?)
+            }
+            op::BY_ID => node_value(self.doc.get_element_by_id(str_arg(args, 0)?)),
+            op::RECT => {
+                let id = id_arg(args, 0)?;
+                self.node(id)?;
+                // Scripts measure right after changing things; give them fresh numbers.
+                if std::mem::take(&mut self.state.stale_layout) {
+                    self.doc.resolve(0.0);
+                }
+                match self.doc.get_client_bounding_rect(id) {
+                    Some(r) => Value::Str(format!("{},{},{},{}", r.x, r.y, r.width, r.height)),
+                    None => Value::Str("0,0,0,0".into()),
+                }
+            }
+            op::VIEWPORT => {
+                let viewport = self.doc.viewport();
+                let (w, h) = viewport.window_size;
+                let scale = viewport.scale_f64().max(0.01);
+                let scroll = self.doc.viewport_scroll();
+                Value::Str(format!("{},{},{},{}", w as f64 / scale, h as f64 / scale, scroll.x, scroll.y))
+            }
+
+            op::GET_VALUE => {
+                let node = self.node(id_arg(args, 0)?)?;
+                let typed =
+                    node.element_data().and_then(|el| el.text_input_data()).map(|d| d.editor.raw_text().to_owned());
+                let textarea = node.element_data().is_some_and(|el| &*el.name.local == "textarea");
+                let initial = || {
+                    if textarea {
+                        Some(node.text_content())
+                    } else {
+                        node.attr(LocalName::from("value")).map(str::to_owned)
+                    }
+                };
+                // Blitz starts a textarea's editor empty instead of with its text, so an empty
+                // editor there means "not typed in yet".
+                let typed = typed.filter(|t| !(textarea && t.is_empty()));
+                Value::Str(typed.or_else(initial).unwrap_or_default())
+            }
+            op::SET_VALUE => {
+                let id = id_arg(args, 0)?;
+                self.node(id)?;
+                // Blitz updates the control's editor from the attribute.
+                self.doc.mutate().set_attribute(id, attr_name("value"), str_arg(args, 1)?);
+                Value::Undefined
+            }
+            op::GET_CHECKED => {
+                let node = self.node(id_arg(args, 0)?)?;
+                Value::Bool(node.element_data().and_then(|el| el.checkbox_input_checked()).unwrap_or(false))
+            }
+            op::SET_CHECKED => {
+                let (id, checked) = (id_arg(args, 0)?, args.get(1).is_some_and(Value::truthy));
+                let slot = self
+                    .doc
+                    .get_node_mut(id)
+                    .and_then(|n| n.element_data_mut())
+                    .and_then(|el| el.checkbox_input_checked_mut());
+                if let Some(slot) = slot {
+                    *slot = checked;
+                }
+                Value::Undefined
+            }
+            _ => return Err(format!("host call {op} is not available")),
+        })
+    }
+}
+
+/// Elements whose text is not escaped when serialized.
+const RAW_TEXT: &[&str] = &["script", "style", "xmp", "iframe", "noembed", "noframes", "plaintext"];
+/// Elements with no end tag.
+const VOID: &[&str] =
+    &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
+
+/// Writes a node as HTML, the way `innerHTML` reads it back (the HTML fragment serialization
+/// algorithm). `raw`: the parent is an element whose text is written as is.
+fn serialize(doc: &BaseDocument, id: NodeId, raw: bool, out: &mut String) {
+    let Some(node) = doc.get_node(id) else { return };
+    match &node.data {
+        NodeData::Element(el) => {
+            let name = &*el.name.local;
+            out.push('<');
+            out.push_str(name);
+            for attr in el.attrs() {
+                out.push(' ');
+                out.push_str(&attr.name.local);
+                out.push_str("=\"");
+                for c in attr.value.chars() {
+                    match c {
+                        '&' => out.push_str("&amp;"),
+                        '"' => out.push_str("&quot;"),
+                        '\u{a0}' => out.push_str("&nbsp;"),
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+            }
+            out.push('>');
+            if VOID.contains(&name) {
+                return;
+            }
+            let raw = RAW_TEXT.contains(&name);
+            for child in &node.children {
+                serialize(doc, *child, raw, out);
+            }
+            out.push_str("</");
+            out.push_str(name);
+            out.push('>');
+        }
+        NodeData::Text(text) if raw => out.push_str(&text.content),
+        NodeData::Text(text) => {
+            for c in text.content.chars() {
+                match c {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '\u{a0}' => out.push_str("&nbsp;"),
+                    c => out.push(c),
+                }
+            }
+        }
+        NodeData::Comment { contents } => {
+            out.push_str("<!--");
+            out.push_str(contents);
+            out.push_str("-->");
+        }
+        _ => {
+            for child in &node.children {
+                serialize(doc, *child, false, out);
+            }
+        }
+    }
+}
+
+/// Is this `<script type>` one we run as a classic script?
+fn is_classic(kind: Option<&str>) -> bool {
+    let kind = kind.unwrap_or("").trim().to_ascii_lowercase();
+    kind.is_empty()
+        || matches!(
+            kind.as_str(),
+            "text/javascript"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+        )
+}
+
+impl Scripting {
+    /// Starts JavaScript for a freshly parsed page and runs its inline scripts, in document
+    /// order. `None` if the engine cannot start. With `virtual_clock`, time stands still except
+    /// in [`Scripting::settle`].
+    pub fn start(engine: &js::Engine, doc: &mut BaseDocument, url: &Url, virtual_clock: bool) -> Option<Scripting> {
+        // A page without scripts costs nothing: no engine is started for it.
+        if !doc.query_selector("script").is_ok_and(|found| found.is_some()) {
+            return None;
+        }
+        let mut state = State {
+            url: url.clone(),
+            started: Instant::now(),
+            virtual_now: virtual_clock.then_some(0.0),
+            wake: None,
+            navigate: None,
+            stale_layout: false,
+        };
+        // The runtime's first act is `dom.js`, which already talks to the page.
+        let created = js::with_host(&mut PageHost { doc, state: &mut state }, || (engine.create)());
+        let rt = match created {
+            Ok(rt) => rt,
+            Err(e) => {
+                js::take_console();
+                eprintln!("lineal: JavaScript could not start: {e}");
+                return None;
+            }
+        };
+        let mut scripting = Scripting { rt, state, errors: Vec::new() };
+        scripting.run_page_scripts(doc);
+        Some(scripting)
+    }
+
+    fn eval(&mut self, doc: &mut BaseDocument, name: &str, source: &str) -> Result<(), JsError> {
+        let Scripting { rt, state, .. } = self;
+        js::with_host(&mut PageHost { doc, state }, || rt.eval(name, source))
+    }
+
+    /// Runs glue code that must not fail; a failure here is a bug in `dom.js`, so it is reported.
+    fn glue(&mut self, doc: &mut BaseDocument, source: &str) {
+        if let Err(e) = self.eval(doc, "lineal:glue", source) {
+            self.errors.push(format!("internal: {e}"));
+        }
+    }
+
+    fn run_page_scripts(&mut self, doc: &mut BaseDocument) {
+        let scripts: Vec<NodeId> = doc.query_selector_all("script").map(|ids| ids.to_vec()).unwrap_or_default();
+        for (n, id) in scripts.into_iter().enumerate() {
+            // An earlier script may have removed this one.
+            let Some(node) = doc.get_node(id).filter(|n| n.flags.is_in_document()) else { continue };
+            let external = node.attr(LocalName::from("src")).is_some();
+            if external || !is_classic(node.attr(LocalName::from("type"))) {
+                continue; // external scripts and modules come in later steps
+            }
+            let source = node.text_content();
+            if source.trim().is_empty() {
+                continue;
+            }
+            self.glue(doc, &format!("__lineal.script({})", id.as_u64()));
+            let name = format!("{}#script{}", self.state.url, n + 1);
+            match self.eval(doc, &name, &source) {
+                Ok(()) => {}
+                Err(JsError::Thrown(message)) => {
+                    // Like a browser: report it and carry on with the next script.
+                    let report = format!("__lineal.report({})", json_string(&message));
+                    self.glue(doc, &report);
+                    self.errors.push(message);
+                }
+                Err(JsError::Crashed(message)) => {
+                    self.errors.push(format!("JavaScript engine failure: {message}"));
+                    return;
+                }
+            }
+        }
+        self.glue(doc, "__lineal.script(null); __lineal.loaded()");
+    }
+
+    /// Runs timers that are due.
+    pub fn tick(&mut self, doc: &mut BaseDocument) {
+        if self.state.wake.is_some_and(|at| at <= self.state.now()) {
+            self.state.wake = None;
+            self.glue(doc, "__lineal.tick()");
+        }
+    }
+
+    /// For `--dump`: lets up to `budget_ms` of page time pass, running timers as they come due.
+    pub fn settle(&mut self, doc: &mut BaseDocument, budget_ms: f64) {
+        let mut rounds = 0;
+        while let (Some(at), Some(now)) = (self.state.wake, self.state.virtual_now) {
+            if at > budget_ms || rounds >= 10_000 {
+                break;
+            }
+            self.state.virtual_now = Some(at.max(now));
+            self.tick(doc);
+            rounds += 1;
+        }
+    }
+
+    /// How long until the page's timers next need [`Scripting::tick`], if they do at all.
+    pub fn next_wake(&self) -> Option<std::time::Duration> {
+        let wait = (self.state.wake? - self.state.now()).max(0.0);
+        Some(std::time::Duration::from_secs_f64(wait / 1000.0))
+    }
+
+    /// Where a script asked to navigate, if it did.
+    pub fn take_navigation(&mut self) -> Option<(Url, bool)> {
+        self.state.navigate.take()
+    }
+}
+
+/// A JavaScript string literal for `s`.
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

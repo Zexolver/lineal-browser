@@ -14,6 +14,7 @@ mod net;
 mod pages;
 mod paint;
 mod profile;
+mod script;
 mod ui;
 
 use std::io::{self, Write};
@@ -43,6 +44,7 @@ Options:
   -c, --container NAME  use a container inside the profile (own cookies); default: `default`
       --private      keep nothing on disk (no profile)
       --no-blocking  don't block ads and trackers
+      --console      with --dump: also print everything the page's scripts log
       --update-filters  download the ad-blocking filter lists now, then exit
   -h, --help         show this help
   -V, --version      show the version
@@ -70,6 +72,7 @@ struct Args {
     private: bool,
     blocking: bool,
     update_filters: bool,
+    console: bool,
 }
 
 fn parse_args(engine: Option<&js::Engine>) -> Result<Args, String> {
@@ -82,6 +85,7 @@ fn parse_args(engine: Option<&js::Engine>) -> Result<Args, String> {
         private: false,
         blocking: true,
         update_filters: false,
+        console: false,
     };
     let mut words = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -114,6 +118,7 @@ fn parse_args(engine: Option<&js::Engine>) -> Result<Args, String> {
             }
             "-p" | "--profile" => args.profile = Some(it.next().ok_or("--profile needs a name")?),
             "-c" | "--container" => args.container = Some(it.next().ok_or("--container needs a name")?),
+            "--console" => args.console = true,
             "--no-blocking" => args.blocking = false,
             "--update-filters" => args.update_filters = true,
             "--private" => args.private = true,
@@ -216,9 +221,9 @@ pub fn run_cli(engine: Option<js::Engine>) -> ExitCode {
     };
     let result = match args.output {
         Output::Browser => {
-            runtime.block_on(run(req, search, profile, &container, args.blocking)).map_err(|e| e.to_string())
+            runtime.block_on(run(req, search, profile, &container, args.blocking, engine)).map_err(|e| e.to_string())
         }
-        _ => runtime.block_on(dump(req, &search, args.width, args.output, profile, &container, args.blocking)),
+        _ => runtime.block_on(dump(req, &search, &args, profile, &container, engine)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -239,6 +244,7 @@ async fn run(
     profile: profile::Profile,
     container: &str,
     blocking: bool,
+    js: Option<js::Engine>,
 ) -> io::Result<()> {
     let jar = profile.cookie_jar(container).map_err(io::Error::other)?;
     let cache = profile.http_cache(container).map_err(io::Error::other)?;
@@ -257,7 +263,7 @@ async fn run(
     let mut terminal = ratatui::init();
     crossterm::execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
 
-    let mut app = app::App::new(client, tx, search);
+    let mut app = app::App::new(client, tx, search, js);
     let size = terminal.size()?;
     app.set_viewport(0, 2, size.width as usize, size.height.saturating_sub(2) as usize);
     app.navigate(start);
@@ -295,6 +301,12 @@ async fn run(
                 pending = true;
             }
             _ = tokio::time::sleep(wait), if pending => {}
+            // The page's timers. Never sooner than a few milliseconds apart, so a script that
+            // re-arms a zero-delay timer forever cannot spin the processor.
+            _ = tokio::time::sleep(app.script_wake().unwrap_or_default().max(Duration::from_millis(4))), if app.script_wake().is_some() => {
+                // (Changes to the page itself arrive as a redraw message.)
+                pending |= app.run_scripts();
+            }
             _ = save_tick.tick() => {
                 let _ = jar.save();
             }
@@ -356,12 +368,12 @@ async fn update_filters() -> Result<(), String> {
 async fn dump(
     mut req: Request,
     search: &str,
-    width: Option<usize>,
-    output: Output,
+    args: &Args,
     profile: profile::Profile,
     container: &str,
-    blocking: bool,
+    js: Option<js::Engine>,
 ) -> Result<(), String> {
+    let (width, output, blocking, console) = (args.width, &args.output, args.blocking, args.console);
     let jar = profile.cookie_jar(container)?;
     let cache = profile.http_cache(container)?;
     // A dump uses whatever lists are on disk, loaded up front so the output reflects them.
@@ -395,12 +407,12 @@ async fn dump(
     };
     let _ = jar.save();
     let mut out = io::stdout().lock();
-    if output == Output::Source {
+    if *output == Output::Source {
         return out.write_all(doc.text.as_bytes()).map_err(|e| e.to_string());
     }
     let cols = width.or_else(|| crossterm::terminal::size().ok().map(|(w, _)| w as usize)).unwrap_or(100);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let engine = engine::Engine::new(client, tx);
+    let engine = engine::Engine::new(client, tx).with_js(js, true);
     let html = if doc.is_html() { doc.text.clone() } else { pages::plain_text(&doc.text) };
     let mut page = engine.page(&html, &doc.url, cols, 50);
     // Give stylesheets a few seconds to arrive.
@@ -409,6 +421,17 @@ async fn dump(
         let _ = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
+    // Let the page's timers run for a couple of (virtual) seconds, then show what scripts said.
+    page.settle_scripts(2000.0);
+    for line in js::take_console() {
+        if console || matches!(line.level, "error" | "warn") {
+            eprintln!("lineal: [{}] {}", line.level, line.text);
+        }
+    }
+    for error in page.script_errors().iter().filter(|e| e.starts_with("internal") || e.starts_with("JavaScript engine"))
+    {
+        eprintln!("lineal: {error}");
+    }
     if blocker.blocked() > 0 {
         eprintln!("lineal: blocked {} ad/tracker request(s)", blocker.blocked());
     }

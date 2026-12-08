@@ -13,15 +13,13 @@ use brimstone_core::common::wtf_8::Wtf8String;
 use brimstone_core::parser::source::Source;
 use brimstone_core::runtime::abstract_operations::define_property_or_throw;
 use brimstone_core::runtime::builtin_function::BuiltinFunction;
-use brimstone_core::runtime::intrinsics::intrinsics::Intrinsic;
+use brimstone_core::runtime::error::type_error;
 use brimstone_core::runtime::intrinsics::rust_runtime::RuntimeFunctionPtr;
-use brimstone_core::runtime::object_value::ObjectValue;
-use brimstone_core::runtime::ordinary_object::ObjectBuilder;
 use brimstone_core::runtime::{
-    Arguments, Context, ContextBuilder, EvalResult, Handle, PropertyDescriptor, PropertyKey, Value, to_string,
+    Arguments, Context, ContextBuilder, EvalResult, Handle, PropertyDescriptor, PropertyKey, Value,
 };
 
-use lineal::js::{Engine, JsError, MEMORY_LIMIT, console_push, contain};
+use lineal::js::{self, Engine, JsError, MEMORY_LIMIT, bootstrap, contain, host_call};
 
 pub const ENGINE: Engine = Engine { name: "brimstone", create: || Ok(Box::new(Runtime::new()?)) };
 
@@ -33,59 +31,55 @@ struct Runtime {
     dead: Option<String>,
 }
 
-fn emit(cx: Context, arguments: Arguments, level: &'static str) -> EvalResult<Handle<Value>> {
-    let mut parts = Vec::with_capacity(arguments.len());
-    for i in 0..arguments.len() {
-        let text = to_string(cx, arguments.get(cx, i))?;
-        // Lone surrogates become U+FFFD: the terminal could not show them anyway.
-        parts.push(text.to_wtf8_string()?.to_string());
+fn from_js(value: Handle<Value>) -> Result<js::Value, ()> {
+    Ok(if value.is_undefined() {
+        js::Value::Undefined
+    } else if value.is_null() {
+        js::Value::Null
+    } else if value.is_bool() {
+        js::Value::Bool(value.as_bool())
+    } else if value.is_number() {
+        js::Value::Num(value.as_number())
+    } else if value.is_string() {
+        // Lone surrogates become U+FFFD: nothing on the Rust side could use them anyway.
+        js::Value::Str(value.as_string().to_wtf8_string().map_err(|_| ())?.to_string())
+    } else {
+        js::Value::Undefined
+    })
+}
+
+/// `__host(op, ...args)`: the one function scripts reach Rust through.
+fn host(mut cx: Context, _this: Handle<Value>, arguments: Arguments) -> EvalResult<Handle<Value>> {
+    let op = arguments.get(cx, 0);
+    let op = if op.is_number() { op.as_number() as u32 } else { 0 };
+    let mut args = Vec::with_capacity(arguments.len().saturating_sub(1));
+    for i in 1..arguments.len() {
+        match from_js(arguments.get(cx, i)) {
+            Ok(v) => args.push(v),
+            Err(()) => return type_error(cx, "host call: out of memory reading a string"),
+        }
     }
-    console_push(level, parts.join(" "));
-    Ok(cx.undefined())
+    match host_call(op, &args) {
+        Ok(js::Value::Undefined) => Ok(cx.undefined()),
+        Ok(js::Value::Null) => Ok(cx.null()),
+        Ok(js::Value::Bool(b)) => Ok(cx.bool(b)),
+        Ok(js::Value::Num(n)) => Ok(cx.number(n)),
+        Ok(js::Value::Str(s)) => Ok(cx.alloc_string(&s)?.as_value()),
+        Err(message) => type_error(cx, &message),
+    }
 }
 
-fn console_log(cx: Context, _this: Handle<Value>, a: Arguments) -> EvalResult<Handle<Value>> {
-    emit(cx, a, "log")
-}
-fn console_info(cx: Context, _this: Handle<Value>, a: Arguments) -> EvalResult<Handle<Value>> {
-    emit(cx, a, "info")
-}
-fn console_warn(cx: Context, _this: Handle<Value>, a: Arguments) -> EvalResult<Handle<Value>> {
-    emit(cx, a, "warn")
-}
-fn console_error(cx: Context, _this: Handle<Value>, a: Arguments) -> EvalResult<Handle<Value>> {
-    emit(cx, a, "error")
-}
-fn console_debug(cx: Context, _this: Handle<Value>, a: Arguments) -> EvalResult<Handle<Value>> {
-    emit(cx, a, "debug")
-}
-
-/// Replaces Brimstone's own `console` (which prints to the terminal Lineal is drawing on).
-fn install_console(mut cx: Context) -> Result<(), String> {
-    let oom = |_| "out of memory setting up console".to_string();
+fn install_host(mut cx: Context) -> Result<(), String> {
+    let oom = |_| "out of memory setting up the host function".to_string();
     let realm = cx.initial_realm();
-    let proto = realm.get_intrinsic(Intrinsic::ObjectPrototype);
-    let console = ObjectBuilder::<ObjectValue>::new(cx).proto(proto).build().map_err(oom)?.to_handle();
-    let functions: [(&'static str, RuntimeFunctionPtr); 5] = [
-        ("log", console_log),
-        ("info", console_info),
-        ("warn", console_warn),
-        ("error", console_error),
-        ("debug", console_debug),
-    ];
-    for (name, function) in functions {
-        let id = cx.rust_runtime_functions.register(function).ok_or("too many native functions")?;
-        let name = cx.alloc_static_string(name).map_err(oom)?;
-        let key = PropertyKey::string_handle(cx, name).map_err(oom)?;
-        let function = BuiltinFunction::create_custom(cx, id, 0, key, realm, None).map_err(oom)?;
-        let desc = PropertyDescriptor::non_enumerable_data(function.as_value());
-        define_property_or_throw(cx, console, key, desc).map_err(|_| "cannot define console method")?;
-    }
-    let name = cx.alloc_static_string("console").map_err(oom)?;
+    let function: RuntimeFunctionPtr = host;
+    let id = cx.rust_runtime_functions.register(function).ok_or("too many native functions")?;
+    let name = cx.alloc_static_string("__host").map_err(oom)?;
     let key = PropertyKey::string_handle(cx, name).map_err(oom)?;
-    let desc = PropertyDescriptor::non_enumerable_data(console.as_value());
+    let function = BuiltinFunction::create_custom(cx, id, 1, key, realm, None).map_err(oom)?;
+    let desc = PropertyDescriptor::non_enumerable_data(function.as_value());
     define_property_or_throw(cx, realm.global_object().as_object(), key, desc)
-        .map_err(|_| "cannot define console".to_string())?;
+        .map_err(|_| "cannot define the host function".to_string())?;
     Ok(())
 }
 
@@ -102,17 +96,19 @@ impl Runtime {
                 .set_options(Rc::new(options))
                 .build()
                 .map_err(|_| "out of memory creating the JavaScript context".to_string())?;
-            install_console(cx)?;
+            install_host(cx)?;
             Ok(cx)
         });
-        match made {
-            Ok(Ok(cx)) => Ok(Runtime { cx, dead: None }),
-            Ok(Err(e)) | Err(e) => Err(e),
-        }
+        let mut runtime = match made {
+            Ok(Ok(cx)) => Runtime { cx, dead: None },
+            Ok(Err(e)) | Err(e) => return Err(e),
+        };
+        js::Runtime::eval(&mut runtime, "lineal:dom.js", &bootstrap()).map_err(|e| format!("bootstrap: {e}"))?;
+        Ok(runtime)
     }
 }
 
-impl lineal::js::Runtime for Runtime {
+impl js::Runtime for Runtime {
     fn eval(&mut self, name: &str, source: &str) -> Result<(), JsError> {
         if let Some(why) = &self.dead {
             return Err(JsError::Crashed(why.clone()));
@@ -152,6 +148,13 @@ mod tests {
     fn brimstone_passes_the_conformance_checks() {
         install_panic_filter();
         let failures = conformance::run(&ENGINE);
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn brimstone_passes_the_dom_checks() {
+        install_panic_filter();
+        let failures = conformance::run_pages(&ENGINE);
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
