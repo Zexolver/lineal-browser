@@ -105,39 +105,60 @@ fn printing(e: &Engine) -> Result<(), String> {
     )
 }
 
-/// The DOM checks: one page of scripted assertions (`tests/dom.html`) rendered with `engine`.
+/// The page checks: pages of scripted assertions (`tests/*.html`) rendered with `engine`.
 /// Returns a description of each failure (empty = all pass).
 pub fn run_pages(engine: &Engine) -> Vec<String> {
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => return vec![format!("tokio: {e}")],
     };
-    runtime.block_on(async {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let jar = match crate::profile::Profile::ephemeral().cookie_jar(crate::profile::DEFAULT_CONTAINER) {
-            Ok(jar) => jar,
-            Err(e) => return vec![e],
-        };
-        let cache = std::sync::Arc::new(crate::cache::HttpCache::disabled());
-        let blocker = std::sync::Arc::new(crate::blocker::Blocker::disabled());
-        let http = match crate::net::client(jar, cache, blocker) {
-            Ok(http) => http,
-            Err(e) => return vec![e.to_string()],
-        };
-        let pages = crate::engine::Engine::new(http, tx).with_js(Some(*engine), true);
-        take_console();
-        let url = url::Url::parse("https://lineal.test/dir/page.html?x=1").expect("static URL");
-        let mut page = pages.page(include_str!("tests/dom.html"), &url, 80, 24);
-        page.settle_scripts(5000.0);
-        let lines: Vec<String> = take_console().into_iter().map(|l| format!("[{}] {}", l.level, l.text)).collect();
-        let mut failures: Vec<String> =
-            lines.iter().filter(|l| l.contains("FAIL") || l.starts_with("[error]")).cloned().collect();
-        failures.extend(page.script_errors().iter().map(|e| format!("script error: {e}")));
-        match lines.iter().find_map(|l| l.strip_prefix("[log] DONE ")) {
-            // Fewer checks than the page has means part of it silently didn't run.
-            Some(count) if count.parse::<usize>().is_ok_and(|n| n >= 100) => {}
-            other => failures.push(format!("the page did not finish its checks (DONE line: {other:?})")),
+    let pages: [(&str, &str, usize); 2] =
+        [("dom", include_str!("tests/dom.html"), 100), ("scripts", include_str!("tests/scripts.html"), 3)];
+    let mut failures = Vec::new();
+    for (name, html, checks) in pages {
+        let found = runtime.block_on(run_page(engine, html, checks));
+        failures.extend(found.into_iter().map(|f| format!("{name}: {f}")));
+    }
+    failures
+}
+
+/// Loads one test page, lets its scripts and timers finish, and collects what went wrong.
+/// The page logs `FAIL ...` lines and ends with `DONE n` (n = how many checks it made).
+async fn run_page(engine: &Engine, html: &str, min_checks: usize) -> Vec<String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let jar = match crate::profile::Profile::ephemeral().cookie_jar(crate::profile::DEFAULT_CONTAINER) {
+        Ok(jar) => jar,
+        Err(e) => return vec![e],
+    };
+    let cache = std::sync::Arc::new(crate::cache::HttpCache::disabled());
+    let blocker = std::sync::Arc::new(crate::blocker::Blocker::disabled());
+    let http = match crate::net::client(jar, cache, blocker) {
+        Ok(http) => http,
+        Err(e) => return vec![e.to_string()],
+    };
+    let pages = crate::engine::Engine::new(http, tx).with_js(Some(*engine), true);
+    take_console();
+    let url = url::Url::parse("https://lineal.test/dir/page.html?x=1").expect("static URL");
+    let mut page = pages.page(html, &url, 80, 24);
+    // External scripts arrive as messages, as in the browser.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while (pages.pending() > 0 || !page.scripts_idle()) && std::time::Instant::now() < deadline {
+        let next = tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await;
+        if let Ok(Some(crate::app::Msg::Script { page: id, event })) = next
+            && id == page.id()
+        {
+            page.script_event(event);
         }
-        failures
-    })
+    }
+    page.settle_scripts(5000.0);
+    let lines: Vec<String> = take_console().into_iter().map(|l| format!("[{}] {}", l.level, l.text)).collect();
+    let mut failures: Vec<String> =
+        lines.iter().filter(|l| l.contains("FAIL") || l.starts_with("[error]")).cloned().collect();
+    failures.extend(page.script_errors().iter().map(|e| format!("script error: {e}")));
+    match lines.iter().find_map(|l| l.strip_prefix("[log] DONE ")) {
+        // Fewer checks than the page has means part of it silently didn't run.
+        Some(count) if count.parse::<usize>().is_ok_and(|n| n >= min_checks) => {}
+        other => failures.push(format!("the page did not finish its checks (DONE line: {other:?})")),
+    }
+    failures
 }

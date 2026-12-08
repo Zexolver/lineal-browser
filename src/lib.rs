@@ -415,10 +415,15 @@ async fn dump(
     let engine = engine::Engine::new(client, tx).with_js(js, true);
     let html = if doc.is_html() { doc.text.clone() } else { pages::plain_text(&doc.text) };
     let mut page = engine.page(&html, &doc.url, cols, 50);
-    // Give stylesheets a few seconds to arrive.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while engine.pending() > 0 && Instant::now() < deadline {
-        let _ = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+    // Give stylesheets and scripts a few seconds to arrive (and scripts to ask for more).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while (engine.pending() > 0 || !page.scripts_idle()) && Instant::now() < deadline {
+        if let Ok(Some(app::Msg::Script { page: id, event })) =
+            tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && id == page.id()
+        {
+            page.script_event(event);
+        }
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     // Let the page's timers run for a couple of (virtual) seconds, then show what scripts said.

@@ -23,6 +23,8 @@ struct State {
     navigate: Option<(Url, bool)>,
     /// A mutation happened since layout was last computed.
     stale_layout: bool,
+    /// Script elements that running code added to the page and that need fetching.
+    requested: Vec<NodeId>,
 }
 
 impl State {
@@ -37,6 +39,17 @@ pub struct Scripting {
     state: State,
     /// Uncaught errors from the page's scripts (also in the console).
     pub errors: Vec<String>,
+    fetcher: Box<dyn Fetcher>,
+    /// The parser's scripts still to run, in order.
+    queue: std::collections::VecDeque<Queued>,
+    /// Scripts added by scripts, waiting for their text.
+    dynamic: Vec<Queued>,
+    /// Fetched script texts by address (kept: the same script may be asked for twice).
+    arrived: std::collections::HashMap<Url, Result<String, String>>,
+    /// `DOMContentLoaded` and `load` have been fired.
+    loaded: bool,
+    /// Inline scripts run so far, to name them in error messages.
+    ran: usize,
 }
 
 struct PageHost<'a> {
@@ -363,6 +376,10 @@ impl js::Host for PageHost<'_> {
                 }
                 Value::Undefined
             }
+            op::RUN_SCRIPT => {
+                self.state.requested.push(id_arg(args, 0)?);
+                Value::Undefined
+            }
             _ => return Err(format!("host call {op} is not available")),
         })
     }
@@ -448,11 +465,39 @@ fn is_classic(kind: Option<&str>) -> bool {
         )
 }
 
+/// Something from the network that a page's scripts were waiting for.
+pub enum ScriptEvent {
+    /// The text at `url` arrived (or could not be had).
+    Resource { url: Url, result: Result<String, String> },
+}
+
+/// How scripts get at the network. Answers come back as [`ScriptEvent`]s, through the app.
+pub trait Fetcher {
+    fn fetch(&self, url: Url);
+}
+
+/// A script waiting its turn.
+struct Queued {
+    node: NodeId,
+    /// `None`: inline; the text is read when its turn comes (an earlier script may change it).
+    src: Option<Url>,
+    /// Added by a script rather than the parser: runs when it arrives, in no particular order,
+    /// and its element gets a `load` or `error` event.
+    dynamic: bool,
+}
+
 impl Scripting {
-    /// Starts JavaScript for a freshly parsed page and runs its inline scripts, in document
-    /// order. `None` if the engine cannot start. With `virtual_clock`, time stands still except
-    /// in [`Scripting::settle`].
-    pub fn start(engine: &js::Engine, doc: &mut BaseDocument, url: &Url, virtual_clock: bool) -> Option<Scripting> {
+    /// Starts JavaScript for a freshly parsed page: runs its scripts in document order, external
+    /// ones as they arrive (see [`Scripting::on_event`]). `None` if the page has no scripts or the
+    /// engine cannot start. With `virtual_clock`, time stands still except in
+    /// [`Scripting::settle`].
+    pub fn start(
+        engine: &js::Engine,
+        doc: &mut BaseDocument,
+        url: &Url,
+        virtual_clock: bool,
+        fetcher: Box<dyn Fetcher>,
+    ) -> Option<Scripting> {
         // A page without scripts costs nothing: no engine is started for it.
         if !doc.query_selector("script").is_ok_and(|found| found.is_some()) {
             return None;
@@ -464,6 +509,7 @@ impl Scripting {
             wake: None,
             navigate: None,
             stale_layout: false,
+            requested: Vec::new(),
         };
         // The runtime's first act is `dom.js`, which already talks to the page.
         let created = js::with_host(&mut PageHost { doc, state: &mut state }, || (engine.create)());
@@ -475,14 +521,27 @@ impl Scripting {
                 return None;
             }
         };
-        let mut scripting = Scripting { rt, state, errors: Vec::new() };
-        scripting.run_page_scripts(doc);
+        let mut scripting = Scripting {
+            rt,
+            state,
+            errors: Vec::new(),
+            fetcher,
+            queue: std::collections::VecDeque::new(),
+            dynamic: Vec::new(),
+            arrived: std::collections::HashMap::new(),
+            loaded: false,
+            ran: 0,
+        };
+        scripting.enqueue_page_scripts(doc);
+        scripting.advance(doc);
         Some(scripting)
     }
 
     fn eval(&mut self, doc: &mut BaseDocument, name: &str, source: &str) -> Result<(), JsError> {
         let Scripting { rt, state, .. } = self;
-        js::with_host(&mut PageHost { doc, state }, || rt.eval(name, source))
+        let result = js::with_host(&mut PageHost { doc, state }, || rt.eval(name, source));
+        self.start_requested(doc);
+        result
     }
 
     /// Runs glue code that must not fail; a failure here is a bug in `dom.js`, so it is reported.
@@ -492,36 +551,140 @@ impl Scripting {
         }
     }
 
-    fn run_page_scripts(&mut self, doc: &mut BaseDocument) {
-        let scripts: Vec<NodeId> = doc.query_selector_all("script").map(|ids| ids.to_vec()).unwrap_or_default();
-        for (n, id) in scripts.into_iter().enumerate() {
-            // An earlier script may have removed this one.
-            let Some(node) = doc.get_node(id).filter(|n| n.flags.is_in_document()) else { continue };
-            let external = node.attr(LocalName::from("src")).is_some();
-            if external || !is_classic(node.attr(LocalName::from("type"))) {
-                continue; // external scripts and modules come in later steps
-            }
-            let source = node.text_content();
-            if source.trim().is_empty() {
-                continue;
-            }
-            self.glue(doc, &format!("__lineal.script({})", id.as_u64()));
-            let name = format!("{}#script{}", self.state.url, n + 1);
-            match self.eval(doc, &name, &source) {
-                Ok(()) => {}
-                Err(JsError::Thrown(message)) => {
-                    // Like a browser: report it and carry on with the next script.
-                    let report = format!("__lineal.report({})", json_string(&message));
-                    self.glue(doc, &report);
-                    self.errors.push(message);
-                }
-                Err(JsError::Crashed(message)) => {
-                    self.errors.push(format!("JavaScript engine failure: {message}"));
-                    return;
-                }
+    /// Scripts that running code just added to the page (`RUN_SCRIPT`): fetch them.
+    fn start_requested(&mut self, doc: &mut BaseDocument) {
+        for node in std::mem::take(&mut self.state.requested) {
+            let src = doc.get_node(node).and_then(|n| n.attr(LocalName::from("src")));
+            let Some(url) = src.and_then(|s| self.state.url.join(s).ok()) else { continue };
+            self.dynamic.push(Queued { node, src: Some(url.clone()), dynamic: true });
+            if !self.arrived.contains_key(&url) {
+                self.fetcher.fetch(url);
             }
         }
-        self.glue(doc, "__lineal.script(null); __lineal.loaded()");
+    }
+
+    /// Queues the parser's scripts: classic ones first, then the deferred ones, each group in
+    /// document order (all of them run after parsing here, which is what `defer` asks for).
+    fn enqueue_page_scripts(&mut self, doc: &mut BaseDocument) {
+        let scripts: Vec<NodeId> = doc.query_selector_all("script").map(|ids| ids.to_vec()).unwrap_or_default();
+        let mut deferred = Vec::new();
+        for node in scripts {
+            let Some(el) = doc.get_node(node) else { continue };
+            if !is_classic(el.attr(LocalName::from("type"))) {
+                continue; // modules come in a later step; data blocks never run
+            }
+            let src = match el.attr(LocalName::from("src")) {
+                Some(src) => match self.state.url.join(src) {
+                    Ok(url) => Some(url),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            let has = |name: &str| el.attr(LocalName::from(name)).is_some();
+            let later = src.is_some() && (has("defer") || has("async"));
+            if let Some(url) = &src {
+                self.fetcher.fetch(url.clone());
+            }
+            let queued = Queued { node, src, dynamic: false };
+            if later { deferred.push(queued) } else { self.queue.push_back(queued) }
+        }
+        self.queue.extend(deferred);
+    }
+
+    /// Runs every script whose turn has come and whose text is here; then, once, the load events.
+    fn advance(&mut self, doc: &mut BaseDocument) {
+        // Scripts added by scripts run as soon as they arrive.
+        let mut i = 0;
+        while i < self.dynamic.len() {
+            let url = self.dynamic[i].src.clone().expect("dynamic scripts are external");
+            match self.arrived.get(&url).cloned() {
+                Some(result) => {
+                    let queued = self.dynamic.remove(i);
+                    self.run(doc, queued, Some(result));
+                    i = 0; // running it may have added more
+                }
+                None => i += 1,
+            }
+        }
+        while let Some(front) = self.queue.front() {
+            let text = match &front.src {
+                Some(url) => match self.arrived.get(url).cloned() {
+                    Some(result) => Some(result),
+                    None => return, // still on its way; later scripts wait for it
+                },
+                None => None,
+            };
+            let queued = self.queue.pop_front().expect("front exists");
+            self.run(doc, queued, text);
+        }
+        if !self.loaded {
+            self.loaded = true;
+            self.glue(doc, "__lineal.script(null); __lineal.loaded()");
+        }
+    }
+
+    /// Runs one script. `fetched`: an external script's text, or why it could not be had.
+    fn run(&mut self, doc: &mut BaseDocument, queued: Queued, fetched: Option<Result<String, String>>) {
+        let node = queued.node.as_u64();
+        // A script that left the document before its turn does not run.
+        if doc.get_node(queued.node).is_none_or(|n| !n.flags.is_in_document()) && !queued.dynamic {
+            return;
+        }
+        let (name, source) = match (&queued.src, fetched) {
+            (Some(url), Some(Ok(text))) => (url.to_string(), text),
+            (Some(url), Some(Err(why))) => {
+                let message = format!("Could not load the script {url}: {why}");
+                // (A filtered script is routine, not a problem worth a warning.)
+                let level = if why.starts_with("blocked") { "debug" } else { "warn" };
+                self.glue(
+                    doc,
+                    &format!("console.{level}({}); __lineal.scriptDone({node}, false)", json_string(&message)),
+                );
+                return;
+            }
+            _ => {
+                self.ran += 1;
+                let text = doc.get_node(queued.node).map(|n| n.text_content()).unwrap_or_default();
+                (format!("{}#script{}", self.state.url, self.ran), text)
+            }
+        };
+        if source.trim().is_empty() {
+            return;
+        }
+        let external = queued.src.is_some();
+        self.glue(doc, &format!("__lineal.script({node})"));
+        match self.eval(doc, &name, &source) {
+            Ok(()) => {}
+            Err(JsError::Thrown(message)) => {
+                // Like a browser: report it and carry on with the next script.
+                self.glue(doc, &format!("__lineal.report({})", json_string(&message)));
+                self.errors.push(message);
+            }
+            Err(JsError::Crashed(message)) => {
+                self.errors.push(format!("JavaScript engine failure: {message}"));
+                self.queue.clear();
+                self.dynamic.clear();
+                return;
+            }
+        }
+        // (Only external scripts announce themselves with a `load` event.)
+        let done = if external { format!("; __lineal.scriptDone({node}, true)") } else { String::new() };
+        self.glue(doc, &format!("__lineal.script(null){done}"));
+    }
+
+    /// Something the scripts were waiting for arrived.
+    pub fn on_event(&mut self, doc: &mut BaseDocument, event: ScriptEvent) {
+        match event {
+            ScriptEvent::Resource { url, result } => {
+                self.arrived.insert(url, result);
+            }
+        }
+        self.advance(doc);
+    }
+
+    /// Nothing is left to load or run (timers aside).
+    pub fn idle(&self) -> bool {
+        self.loaded && self.queue.is_empty() && self.dynamic.is_empty()
     }
 
     /// Runs timers that are due.

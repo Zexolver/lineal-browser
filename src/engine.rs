@@ -41,6 +41,10 @@ pub struct Engine {
     nav: Arc<Nav>,
     shell: Arc<Shell>,
     ua_css: String,
+    /// The channel back to the app (answers to what scripts ask of the network).
+    tx: UnboundedSender<Msg>,
+    /// Numbers pages, so an answer meant for a page that is gone can be told apart.
+    next_page: std::sync::atomic::AtomicU64,
     /// The JavaScript engine pages run their scripts with, if this build has one.
     js: Option<crate::js::Engine>,
     /// `--dump`: scripts see a clock that only moves when the page is told to wait.
@@ -134,8 +138,10 @@ impl Engine {
                 cache: Arc::new(Mutex::new(HashMap::new())),
             }),
             nav: Arc::new(Nav { tx: tx.clone() }),
-            shell: Arc::new(Shell { tx, queued: std::sync::atomic::AtomicBool::new(false) }),
+            shell: Arc::new(Shell { tx: tx.clone(), queued: std::sync::atomic::AtomicBool::new(false) }),
             ua_css,
+            tx,
+            next_page: std::sync::atomic::AtomicU64::new(1),
             js: None,
             virtual_clock: false,
         }
@@ -179,8 +185,12 @@ impl Engine {
         };
         let mut doc = HtmlDocument::from_html(html, config);
         doc.resolve(0.0);
-        let script = self.js.as_ref().and_then(|js| Scripting::start(js, &mut doc, url, self.virtual_clock));
-        let mut page = Page { doc, painter: Painter::default(), map: RowMap::default(), cols, rows, script };
+        let id = self.next_page.fetch_add(1, Ordering::Relaxed);
+        let script = self.js.as_ref().and_then(|js| {
+            let fetcher = ScriptNet { net: self.net.clone(), tx: self.tx.clone(), page: id };
+            Scripting::start(js, &mut doc, url, self.virtual_clock, Box::new(fetcher))
+        });
+        let mut page = Page { id, doc, painter: Painter::default(), map: RowMap::default(), cols, rows, script };
         if let Some(fragment) = url.fragment() {
             page.doc.scroll_to_fragment(fragment);
         }
@@ -194,6 +204,7 @@ fn viewport_px(cols: usize, rows: usize) -> (u32, u32) {
 
 /// One loaded page.
 pub struct Page {
+    id: u64,
     pub doc: HtmlDocument,
     painter: Painter,
     /// Row layout of the last paint, to turn screen rows back into page positions.
@@ -205,6 +216,23 @@ pub struct Page {
 }
 
 impl Page {
+    /// This page's number (see [`Msg::Script`]).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Something this page's scripts were waiting for arrived.
+    pub fn script_event(&mut self, event: crate::script::ScriptEvent) {
+        if let Some(script) = &mut self.script {
+            script.on_event(&mut self.doc, event);
+        }
+    }
+
+    /// The page's scripts have all loaded and run (timers aside).
+    pub fn scripts_idle(&self) -> bool {
+        self.script.as_ref().is_none_or(|s| s.idle())
+    }
+
     /// Runs the page's timers that are due.
     pub fn tick_scripts(&mut self) {
         if let Some(script) = &mut self.script {
@@ -687,6 +715,43 @@ impl NetProvider for Net {
                 }
             }
             pending.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+}
+
+/// The network as a page's scripts see it: through the same client, cache and filter as the
+/// page's other resources, with answers delivered to the app as messages.
+struct ScriptNet {
+    net: Arc<Net>,
+    tx: UnboundedSender<Msg>,
+    page: u64,
+}
+
+impl crate::script::Fetcher for ScriptNet {
+    fn fetch(&self, url: Url) {
+        let (net, tx, page) = (self.net.clone(), self.tx.clone(), self.page);
+        net.pending.fetch_add(1, Ordering::Relaxed);
+        self.net.rt.spawn(async move {
+            let source = net.source.lock().unwrap().clone();
+            net.client.blocker.wait_ready().await;
+            let result = if net.client.blocker.should_block(&url, source.as_ref(), "script") {
+                Err("blocked by the ad and tracker filter".to_string())
+            } else {
+                let bytes = match url.scheme() {
+                    "http" | "https" => fetch_resource(&net.client, &Request::get(url.clone())).await.map(|(_, b)| b),
+                    "data" => data_url(url.as_str()),
+                    "file" => match url.to_file_path() {
+                        Ok(p) => tokio::fs::read(p).await.ok().map(Bytes::from),
+                        Err(_) => None,
+                    },
+                    _ => None,
+                };
+                bytes
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .ok_or_else(|| "it could not be fetched".to_string())
+            };
+            net.pending.fetch_sub(1, Ordering::Relaxed);
+            let _ = tx.send(Msg::Script { page, event: crate::script::ScriptEvent::Resource { url, result } });
         });
     }
 }

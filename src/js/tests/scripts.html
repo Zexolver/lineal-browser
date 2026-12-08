@@ -1,0 +1,47 @@
+<!doctype html>
+<html><head><title>script loading checks</title></head>
+<body>
+<script>
+"use strict";
+window.order = [];
+window.say = (s) => order.push(s);
+</script>
+<script src="data:text/javascript,say('deferred')" defer></script>
+<script src="data:text/javascript,say('external 1: ' + document.currentScript.tagName); window.fromExternal = 7;"></script>
+<script>say("inline sees external: " + window.fromExternal);</script>
+<script src="file:///nonexistent-lineal-test/missing.js"></script>
+<script type="application/json">{"this is": "data, not a script"}</script>
+<script>
+"use strict";
+say("inline 2");
+const good = document.createElement("script");
+good.src = "data:text/javascript,window.dyn = 1; say('dynamic external')";
+good.onload = () => say("dynamic load event, dyn=" + window.dyn);
+document.head.appendChild(good);
+const bad = document.createElement("script");
+bad.src = "file:///nonexistent-lineal-test/nope.js";
+bad.addEventListener("error", () => say("dynamic error event"));
+document.head.appendChild(bad);
+const inline = document.createElement("script");
+inline.textContent = "say('dynamic inline, currentScript=' + document.currentScript.tagName)";
+document.body.appendChild(inline);
+say("after dynamic inline");
+const holder = document.createElement("div");
+holder.innerHTML = "<script>say('MUST NOT RUN: innerHTML script')<\/script>";
+document.body.appendChild(holder);
+const detached = document.createElement("script");
+detached.textContent = "say('MUST NOT RUN: never attached')";
+document.addEventListener("DOMContentLoaded", () => say("DOMContentLoaded"));
+window.addEventListener("load", () => say("load"));
+setTimeout(() => {
+  const want = ["external 1: SCRIPT", "inline sees external: 7", "inline 2", "dynamic inline, currentScript=SCRIPT", "after dynamic inline",
+    "deferred", "DOMContentLoaded", "load"];
+  const start = order.slice(0, want.length), rest = order.slice(want.length).sort();
+  const wantRest = ["dynamic error event", "dynamic external", "dynamic load event, dyn=1"];
+  if (JSON.stringify(start) !== JSON.stringify(want)) console.log("FAIL order: " + JSON.stringify(order));
+  if (JSON.stringify(rest) !== JSON.stringify(wantRest)) console.log("FAIL dynamic scripts: " + JSON.stringify(rest));
+  if (order.indexOf("dynamic external") > order.indexOf("dynamic load event, dyn=1")) console.log("FAIL load event before the script ran");
+  console.log("DONE 3");
+}, 300);
+</script>
+</body></html>

@@ -389,7 +389,24 @@
       if (wasConnected && !now) lifecycle(node, "disconnectedCallback");
       if (now) { if (wasConnected) lifecycle(node, "disconnectedCallback"); upgradeTree(node); lifecycle(node, "connectedCallback"); }
     }
+    if (freshScripts && node.nodeType === 1) runFreshScripts(node);
     return node;
+  };
+  // Scripts made with createElement run when they join the document (parsed ones are Rust's job,
+  // and ones that came from innerHTML never run).
+  let freshScripts = 0;
+  const CLASSIC = /^(|text\/javascript|application\/javascript|application\/x-javascript|text\/ecmascript|application\/ecmascript)$/i;
+  const runFreshScripts = (root) => {
+    const found = root._name === "script" ? [root] : Array.from(root.querySelectorAll("script"));
+    for (const el of found) {
+      if (!el._fresh || !connected(el)) continue;
+      el._fresh = false; freshScripts--;
+      if (!CLASSIC.test((el.getAttribute("type") || "").trim())) continue;
+      if (el.hasAttribute("src")) { host(OP.RUN_SCRIPT, el[ID]); continue; }
+      const code = el.textContent, before = internal.currentScript;
+      internal.currentScript = el;
+      try { (0, eval)(code); } catch (e) { report(e); } finally { internal.currentScript = before; }
+    }
   };
   const detach = (node) => {
     const parent = node.parentNode;
@@ -1196,6 +1213,7 @@
       const cls = name.includes("-") ? registry.get(name) : null;
       const el = wrap(host(OP.CREATE_ELEMENT, name, "h"));
       if (cls) upgrade(el, cls);
+      if (name === "script") { el._fresh = true; freshScripts++; }
       return el;
     }
     createElementNS(ns, name) {
@@ -1526,6 +1544,14 @@
       },
       // `document.currentScript` while a script runs.
       script(id) { internal.currentScript = id === null ? null : wrap(id); },
+      // An external script finished (or could not be loaded): tell whoever is listening on it.
+      scriptDone(id, ok) {
+        const el = wrap(id);
+        if (!el) return;
+        const event = new Event(ok ? "load" : "error");
+        el.dispatchEvent(event);
+        wake();
+      },
       // The page has been parsed and its scripts have run.
       loaded() {
         internal.readyState = "interactive";

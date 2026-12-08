@@ -135,6 +135,8 @@ host_ops! {
     SET_VALUE = 61,
     GET_CHECKED = 62,
     SET_CHECKED = 63,
+    /// `(script element)`: a script added an external script to the page; fetch and run it.
+    RUN_SCRIPT = 70,
 }
 
 /// The script every runtime starts with: the host-call table, then `dom.js`.
@@ -378,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn quickjs_passes_the_dom_checks() {
+    fn quickjs_passes_the_page_checks() {
         let failures = super::conformance::run_pages(&super::quickjs::ENGINE);
         assert!(failures.is_empty(), "{failures:#?}");
     }

@@ -152,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn brimstone_passes_the_dom_checks() {
+    fn brimstone_passes_the_page_checks() {
         install_panic_filter();
         let failures = conformance::run_pages(&ENGINE);
         assert!(failures.is_empty(), "{failures:#?}");

@@ -31,6 +31,11 @@ pub enum Msg {
     Navigate(NavigationOptions),
     /// A stylesheet or other resource arrived; the page needs a new layout.
     Redraw,
+    /// Something page `page`'s scripts were waiting for arrived.
+    Script {
+        page: u64,
+        event: crate::script::ScriptEvent,
+    },
 }
 
 struct Entry {
@@ -258,6 +263,13 @@ impl App {
                 self.engine.redraw_seen();
                 self.dirty = true;
             }
+            Msg::Script { page, event } => {
+                // (An answer for a page that has been left behind is dropped.)
+                if let Some(current) = self.page.as_mut().filter(|p| p.id() == page) {
+                    current.script_event(event);
+                    self.after_scripts();
+                }
+            }
         }
     }
 
@@ -313,6 +325,13 @@ impl App {
     pub fn run_scripts(&mut self) -> bool {
         let Some(page) = &mut self.page else { return false };
         page.tick_scripts();
+        self.after_scripts()
+    }
+
+    /// Scripts just ran: pick up a new title or a navigation they asked for. Returns whether
+    /// the browser chrome changed.
+    fn after_scripts(&mut self) -> bool {
+        let Some(page) = &self.page else { return false };
         let title = page.title();
         let retitled = !title.is_empty() && title != self.title;
         if retitled {
