@@ -278,7 +278,8 @@ async fn run(
 /// are downloaded and the blocker reloads. Never delays the UI.
 fn start_blocking(blocker: Arc<blocker::Blocker>) {
     let Some(dir) = blocker::filters_dir() else {
-        let _ = tokio::task::spawn_blocking(move || blocker.load_from(std::path::Path::new("")));
+        // Runs detached: nothing waits for the (empty) load.
+        drop(tokio::task::spawn_blocking(move || blocker.load_from(std::path::Path::new(""))));
         return;
     };
     tokio::spawn(async move {

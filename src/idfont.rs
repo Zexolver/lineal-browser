@@ -4,8 +4,9 @@
 //! things from a font: which character a glyph stands for, and how many cells wide it is. Real
 //! fonts are bad at both: a character no installed font covers comes back as "missing glyph", and
 //! their widths don't fit the cell grid. So instead of depending on whatever fonts a machine has,
-//! we build our own: one font per Unicode plane in which glyph number = code point's low 16 bits
-//! + 1, with an advance of exactly 0, 1 or 2 cells (from `unicode-width`) and no outlines at all.
+//! we build our own: one font per Unicode plane in which a glyph's number is the code point's low
+//! 16 bits plus one, with an advance of exactly 0, 1 or 2 cells (from `unicode-width`) and no
+//! outlines at all.
 //! Text shaped with them maps back to characters without loss, on every system alike.
 
 use std::sync::OnceLock;

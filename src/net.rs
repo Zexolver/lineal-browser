@@ -152,11 +152,11 @@ async fn fetch_http(http: &Http, req: &Request) -> Result<Outcome, String> {
         }
     }
     let mut resp = builder.send().await.map_err(describe_error)?;
-    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
-        if let Some(entry) = stale {
-            http.cache.refresh(&req.url, &entry, resp.headers());
-            return Ok(outcome_from_entry(entry));
-        }
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED
+        && let Some(entry) = stale
+    {
+        http.cache.refresh(&req.url, &entry, resp.headers());
+        return Ok(outcome_from_entry(entry));
     }
     let url = resp.url().clone();
     let status = resp.status().as_u16();

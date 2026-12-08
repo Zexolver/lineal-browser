@@ -216,10 +216,10 @@ fn include_names(text: &str) -> Vec<String> {
             depth += 1;
         } else if line.starts_with("!#endif") {
             depth = depth.saturating_sub(1);
-        } else if depth == 0 {
-            if let Some(name) = line.strip_prefix("!#include ") {
-                names.push(name.trim().to_owned());
-            }
+        } else if depth == 0
+            && let Some(name) = line.strip_prefix("!#include ")
+        {
+            names.push(name.trim().to_owned());
         }
     }
     names
