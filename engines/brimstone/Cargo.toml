@@ -1,0 +1,36 @@
+# Lineal with the Brimstone JavaScript engine (pure Rust).
+#
+# This is a package of its own, outside the main one, because Brimstone needs exact versions of
+# the `icu` crates (its Unicode data is generated for them) and a patched `indexmap`. Kept here
+# with its own lockfile, those pins cannot touch the main build.
+#
+#     cd engines/brimstone && cargo build --release      ->  target/release/lineal-brimstone
+[package]
+name = "lineal-brimstone"
+version = "0.1.0-alpha.2"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Not part of any workspace: this directory has its own Cargo.lock.
+[workspace]
+
+[dependencies]
+lineal = { path = "../.." }
+# `no_jemalloc`: Brimstone otherwise makes jemalloc (C) the allocator of the whole program.
+brimstone_core = { git = "https://github.com/Hans-Halverson/brimstone", rev = "3688945d79de34d3a6d01e76894a62d5a5848680", default-features = false, features = ["alloc_error", "annex_b", "no_jemalloc"] }
+brimstone_serialized_heap = { git = "https://github.com/Hans-Halverson/brimstone", rev = "3688945d79de34d3a6d01e76894a62d5a5848680" }
+
+# Same as the main build, except that panics unwind: Brimstone panics on the few constructs it
+# doesn't implement yet, and Lineal catches that instead of dying with the page.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+# Brimstone names this fork of indexmap only in its own workspace's patch table, and a patch
+# table has to be repeated by whoever builds the final program.
+[patch.crates-io]
+indexmap-allocator-api = { git = "https://github.com/Hans-Halverson/indexmap-allocator-api.git", rev = "36852f985c01fb9f58f2d9e510655ca1dbb1f4d0" }

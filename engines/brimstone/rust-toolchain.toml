@@ -1,0 +1,3 @@
+# Brimstone uses language features newer than the main package needs; this is the version it pins itself.
+[toolchain]
+channel = "1.100.0"

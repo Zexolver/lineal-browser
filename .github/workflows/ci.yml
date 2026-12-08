@@ -32,6 +32,27 @@ jobs:
       - run: cargo clippy --all-targets --features js-quickjs -- -D warnings
       - run: cargo test --features js-quickjs
 
+  # The Brimstone JavaScript engine has a package, lockfile and toolchain pin of its own. It is
+  # experimental, so this job stands apart: nothing else waits for it.
+  brimstone:
+    name: Brimstone build (ubuntu-latest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engines/brimstone
+    steps:
+      - uses: actions/checkout@v5
+      # Must match engines/brimstone/rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines/brimstone
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
   build:
     name: Build ${{ matrix.target }}
     needs: test
