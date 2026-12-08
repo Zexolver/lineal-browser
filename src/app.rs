@@ -337,11 +337,19 @@ impl App {
         if retitled {
             self.title = title;
         }
+        // `history.pushState`: the address changed though nothing was loaded.
+        let mut readdressed = false;
+        if self.loading.is_none()
+            && let Some(url) = page.script_location().filter(|u| **u != self.url)
+        {
+            self.url = url.clone();
+            readdressed = true;
+        }
         if let Some(notice) = self.page.as_mut().and_then(|p| p.take_script_notices().into_iter().next()) {
             self.message(notice);
         }
         self.follow_script_navigation();
-        retitled
+        retitled || readdressed
     }
 
     /// A script set `location`: go there.
@@ -395,6 +403,12 @@ impl App {
     // ---- input ----------------------------------------------------------------------------
 
     pub fn on_event(&mut self, ev: Event) {
+        self.handle_event(ev);
+        // The page's scripts may have reacted: a new title, or somewhere else to go.
+        self.after_scripts();
+    }
+
+    fn handle_event(&mut self, ev: Event) {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
             Event::Mouse(m) => self.on_mouse(m),

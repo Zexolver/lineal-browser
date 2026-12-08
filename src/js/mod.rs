@@ -148,6 +148,11 @@ host_ops! {
     SET_VALUE = 61,
     GET_CHECKED = 62,
     SET_CHECKED = 63,
+    /// `(id)`: gives an element the keyboard focus; `BLUR()` takes it away.
+    FOCUS = 64,
+    BLUR = 65,
+    /// `(bool)`: whether the event Rust just had dispatched may still do its usual thing.
+    EVENT_RESULT = 66,
     /// `(script element)`: a script added an external script to the page; fetch and run it.
     RUN_SCRIPT = 70,
     /// `(method, url, "name: value\n..." headers, body | null, body is bytes, credentials, mode) -> id`.

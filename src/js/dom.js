@@ -72,6 +72,8 @@
 
   // ---- events -------------------------------------------------------------------------------
   const LISTENERS = Symbol("listeners");
+  // Event types some listener was ever added for: lets frequent events nobody wants be skipped.
+  const heard = new Set();
   class Event {
     constructor(type, init) {
       init = init || {};
@@ -157,6 +159,7 @@
       const capture = typeof options === "boolean" ? options : !!(options && options.capture);
       const once = !!(options && options.once), signal = options && options.signal;
       if (signal && signal.aborted) return;
+      heard.add(type);
       const map = this[LISTENERS] || (this[LISTENERS] = new Map());
       let list = map.get(type);
       if (!list) map.set(type, (list = []));
@@ -232,7 +235,7 @@
       Object.defineProperty(proto, "on" + name.toLowerCase(), {
         configurable: true, enumerable: true,
         get() { return inlineHandler(this, name); },
-        set(fn) { (this[HANDLERS] || (this[HANDLERS] = {}))[name] = typeof fn === "function" ? fn : null; },
+        set(fn) { heard.add(name); (this[HANDLERS] || (this[HANDLERS] = {}))[name] = typeof fn === "function" ? fn : null; },
       });
     }
   };
@@ -812,8 +815,8 @@
     get contentEditable() { return this.getAttribute("contenteditable") || "inherit"; }
     set contentEditable(v) { this.setAttribute("contenteditable", v); }
     click() { this.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); }
-    focus() { internal.active = this; }
-    blur() { if (internal.active === this) internal.active = null; }
+    focus() { moveFocus(this, true); }
+    blur() { if (document.activeElement === this) moveFocus(null, true); }
   }
   reflect(HTMLElement.prototype, ["title", "lang", "dir", "role", ["accessKey", "accesskey"]]);
   reflect(HTMLElement.prototype, ["hidden", "inert", "draggable"], "bool");
@@ -1303,6 +1306,55 @@
   }
   handlerProps(Document.prototype);
   const document = wrap(host(OP.ROOT));
+
+  // ---- focus and what user events lead to ----------------------------------------------------
+  // Moves the focus, with the events that go with it. `fromScript`: tell the page (Rust) too.
+  const moveFocus = (to, fromScript) => {
+    const from = internal.active && connected(internal.active) ? internal.active : null;
+    if (from === to) return;
+    if (from) {
+      from.dispatchEvent(new FocusEvent("blur", { relatedTarget: to }));
+      from.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: to }));
+      // A text control tells of its new value when the user leaves it.
+      if (from._valueAtFocus !== undefined && from._valueAtFocus !== from.value) from.dispatchEvent(new Event("change", { bubbles: true }));
+      from._valueAtFocus = undefined;
+    }
+    internal.active = to;
+    if (fromScript) to ? host(OP.FOCUS, to[ID]) : host(OP.BLUR);
+    if (to) {
+      if (/^(input|textarea|select)$/.test(to._name)) to._valueAtFocus = to.value;
+      to.dispatchEvent(new FocusEvent("focus", { relatedTarget: from }));
+      to.dispatchEvent(new FocusEvent("focusin", { bubbles: true, relatedTarget: from }));
+    }
+  };
+  // Controls whose state the pending default action is about to change: they get `input` and
+  // `change` once it has (see `afterDefault`).
+  let toggled = [];
+  const isSubmitter = (el) => (el._name === "button" && el.type === "submit") || (el._name === "input" && /^(submit|image)$/.test(el.type));
+  // Asks the page's scripts whether a form may be submitted. Returns false if they said no.
+  const maySubmit = (form, submitter) => form.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }));
+  const userEvent = (target, type, init) => {
+    const Cls = /^(click|dblclick|mouse|contextmenu)/.test(type) ? MouseEvent : /^pointer/.test(type) ? PointerEvent : /^key/.test(type) ? KeyboardEvent : type === "input" ? InputEvent : Event;
+    const event = new Cls(type, Object.assign({ bubbles: !/^(mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), cancelable: type !== "input", composed: true, view: global }, init));
+    event.isTrusted = true;
+    if (type === "click") event.detail = 1;
+    if (type === "input") event.inputType = "insertText";
+    let go = target.dispatchEvent(event);
+    if (!go || target.nodeType !== 1) return go;
+    if (type === "click") {
+      const control = target.closest("button, input, select, label");
+      if (control && !control.disabled) {
+        const el = control._name === "label" ? control.control : control;
+        if (el && isSubmitter(el) && el.form) go = maySubmit(el.form, el);
+        else if (el && el._name === "input" && /^(checkbox|radio)$/.test(el.type)) toggled.push([el, el.checked]);
+        else if (el && el._name === "select") toggled.push([el, el.value]);
+      }
+    } else if (type === "keydown" && init.key === "Enter" && target._name === "input" && target.form && !/^(checkbox|radio|submit|button|reset|file|image)$/.test(target.type)) {
+      // Enter in a text field submits its form.
+      go = maySubmit(target.form, null);
+    }
+    return go;
+  };
 
   // ---- timers -------------------------------------------------------------------------------
   let nextTimer = 1;
@@ -1973,16 +2025,31 @@
         global.dispatchEvent(new Event("pageshow"));
         wake();
       },
-      // A user action on a node. Returns whether the default action should still happen.
+      // A user event on a node (null: the window). Tells Rust whether what the event normally
+      // does may still happen.
       dispatch(id, type, init) {
+        // Nobody ever asked to hear about pointer movement: don't spend time on it.
+        if (/^(mouse(move|over|out|enter|leave)|pointer(move|over|out|enter|leave))$/.test(type) && !heard.has(type)) return;
         const target = id === null ? global : wrap(id);
-        if (!target) return true;
-        const Cls = /^(click|dblclick|mouse|contextmenu)/.test(type) ? MouseEvent : /^key/.test(type) ? KeyboardEvent : /^(focus|blur)/.test(type) ? FocusEvent : type === "input" ? InputEvent : type === "submit" ? SubmitEvent : Event;
-        const event = new Cls(type, Object.assign({ bubbles: !/^(focus|blur|load|scroll)$/.test(type), cancelable: true }, init));
-        event.isTrusted = true;
-        const go = target.dispatchEvent(event);
+        if (!target) return;
+        let go = true;
+        if (type === "focus") moveFocus(target, false);
+        else if (type === "blur") { if (internal.active === target) moveFocus(null, false); }
+        else if (type !== "focusin" && type !== "focusout") go = userEvent(target, type, init || {});
+        host(OP.EVENT_RESULT, go);
         wake();
-        return go;
+      },
+      // The default action of the last user event has run.
+      afterDefault() {
+        const list = toggled;
+        toggled = [];
+        for (const [el, before] of list) {
+          const now = el._name === "select" ? el.value : el.checked;
+          if (now === before) continue;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        if (list.length) wake();
       },
       report,
     },

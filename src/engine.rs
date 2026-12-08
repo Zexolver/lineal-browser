@@ -195,7 +195,16 @@ impl Engine {
             };
             Scripting::start(js, &mut doc, url, self.virtual_clock, Box::new(fetcher))
         });
-        let mut page = Page { id, doc, painter: Painter::default(), map: RowMap::default(), cols, rows, script };
+        let mut page = Page {
+            id,
+            doc,
+            painter: Painter::default(),
+            map: RowMap::default(),
+            cols,
+            rows,
+            script,
+            script_focus: None,
+        };
         if let Some(fragment) = url.fragment() {
             page.doc.scroll_to_fragment(fragment);
         }
@@ -218,6 +227,8 @@ pub struct Page {
     rows: usize,
     /// The page's JavaScript world, when this build runs scripts.
     script: Option<Scripting>,
+    /// The element scripts were last told has the focus.
+    script_focus: Option<blitz_dom::NodeId>,
 }
 
 impl Page {
@@ -269,6 +280,11 @@ impl Page {
     /// How long until the page's timers next need [`Page::tick_scripts`].
     pub fn script_wake(&self) -> Option<std::time::Duration> {
         self.script.as_ref().and_then(|s| s.next_wake())
+    }
+
+    /// The page's address if its scripts changed it without loading (`history.pushState`).
+    pub fn script_location(&self) -> Option<&Url> {
+        self.script.as_ref().map(|s| s.location())
     }
 
     /// Where a script asked to go (`location = ...`), and whether that replaces this page in history.
@@ -403,8 +419,34 @@ impl Page {
     }
 
     fn send(&mut self, event: UiEvent) {
-        let mut driver = blitz_dom::EventDriver::new(&mut self.doc, blitz_dom::NoopEventHandler);
+        let Some(script) = &mut self.script else {
+            let mut driver = blitz_dom::EventDriver::new(&mut self.doc, blitz_dom::NoopEventHandler);
+            driver.handle_ui_event(event);
+            return;
+        };
+        // Scripts hear of each event first and may cancel what it would normally do.
+        let mut driver = blitz_dom::EventDriver::new(&mut self.doc, ScriptEvents { script });
         driver.handle_ui_event(event);
+        if let Some(script) = &mut self.script {
+            script.after_default(&mut self.doc);
+        }
+        self.tell_scripts_of_focus();
+    }
+
+    /// Scripts hear `focus` and `blur` however the focus moved: by Tab, by a click, or because
+    /// the element that had it went away.
+    fn tell_scripts_of_focus(&mut self) {
+        let Some(script) = &mut self.script else { return };
+        let now = self.doc.get_focussed_node_id();
+        if now == self.script_focus {
+            return;
+        }
+        match (now, self.script_focus) {
+            (Some(id), _) => script.dispatch(&mut self.doc, Some(id), "focus", "{}"),
+            (None, Some(old)) => script.dispatch(&mut self.doc, Some(old), "blur", "{}"),
+            (None, None) => true,
+        };
+        self.script_focus = now;
     }
 
     pub fn mouse_move(&mut self, col: usize, row: usize) {
@@ -485,6 +527,7 @@ impl Page {
         if let Some(id) = moved {
             self.reveal(id);
         }
+        self.tell_scripts_of_focus();
         moved.is_some()
     }
 
@@ -539,6 +582,7 @@ impl Page {
 
     pub fn blur(&mut self) {
         self.doc.clear_focus();
+        self.tell_scripts_of_focus();
     }
 
     /// Sends a key to the focused element.
@@ -555,6 +599,65 @@ impl Page {
                 text: text.map(Into::into),
             };
             self.send(if state == KeyState::Pressed { UiEvent::KeyDown(event) } else { UiEvent::KeyUp(event) });
+        }
+    }
+}
+
+/// Passes Blitz's DOM events on to the page's scripts.
+struct ScriptEvents<'a> {
+    script: &'a mut Scripting,
+}
+
+impl blitz_dom::EventHandler for ScriptEvents<'_> {
+    fn handle_event(
+        &mut self,
+        _chain: &[blitz_dom::NodeId],
+        event: &mut blitz_traits::events::DomEvent,
+        doc: &mut dyn blitz_dom::Document,
+        state: &mut blitz_traits::events::EventState,
+    ) {
+        use blitz_traits::events::DomEventData as D;
+        let mods = |m: Modifiers| {
+            format!(
+                "altKey:{},ctrlKey:{},metaKey:{},shiftKey:{}",
+                m.contains(Modifiers::ALT),
+                m.contains(Modifiers::CONTROL),
+                m.contains(Modifiers::META),
+                m.contains(Modifiers::SHIFT)
+            )
+        };
+        let init = match &event.data {
+            D::Click(p)
+            | D::DoubleClick(p)
+            | D::ContextMenu(p)
+            | D::MouseDown(p)
+            | D::MouseUp(p)
+            | D::PointerDown(p)
+            | D::PointerUp(p)
+            | D::MouseMove(p)
+            | D::MouseOver(p)
+            | D::MouseOut(p)
+            | D::MouseEnter(p)
+            | D::MouseLeave(p) => {
+                format!("{{clientX:{},clientY:{},button:0,{}}}", p.coords.client_x, p.coords.client_y, mods(p.mods))
+            }
+            D::KeyDown(k) | D::KeyUp(k) | D::KeyPress(k) => {
+                let key = k.key.to_string();
+                format!(
+                    "{{key:{},repeat:{},{}}}",
+                    crate::script::json_string(&key),
+                    k.is_auto_repeating,
+                    mods(k.modifiers)
+                )
+            }
+            D::Input(input) => format!("{{data:{}}}", crate::script::json_string(&input.value)),
+            D::Focus(_) | D::Blur(_) | D::FocusIn(_) | D::FocusOut(_) => "{}".to_string(),
+            // Pointer moves, wheel and the rest: nothing scripts on these sites need yet.
+            _ => return,
+        };
+        let mut doc = doc.inner_mut();
+        if !self.script.dispatch(&mut doc, Some(event.target), event.data.name(), &init) {
+            state.prevent_default();
         }
     }
 }
@@ -1147,5 +1250,97 @@ mod unicode_tests {
         assert_eq!(g.get(a + 3, row).ch, '|');
         assert_eq!(g.get(a + 4, row).symbol(), "\u{e19}\u{e31}\u{e49}");
         assert_eq!(g.get(a + 5, row).ch, 'z');
+    }
+}
+
+/// User input reaching a page's scripts (needs a JavaScript engine in the build).
+#[cfg(all(test, feature = "js-quickjs"))]
+mod script_input_tests {
+    use super::*;
+
+    const PAGE: &str = r#"<!doctype html><body>
+        <a id="link" href="/elsewhere">link</a>
+        <form id="form" action="/submitted"><input id="field" name="q"><input type="checkbox" id="box"><button id="go">go</button></form>
+        <script>
+        const say = (s) => console.log(s);
+        const field = document.getElementById("field");
+        document.getElementById("link").addEventListener("click", (e) => { e.preventDefault(); history.pushState({}, "", "/routed"); say("link click, trusted " + e.isTrusted); });
+        document.getElementById("form").addEventListener("submit", (e) => { e.preventDefault(); say("submit q=" + new FormData(e.target).get("q") + " by " + (e.submitter && e.submitter.id)); });
+        field.addEventListener("keydown", (e) => { if (e.key === "x") e.preventDefault(); });
+        field.addEventListener("input", () => say("input " + field.value));
+        field.addEventListener("change", () => say("change " + field.value));
+        field.addEventListener("focus", () => say("focus, active is field: " + (document.activeElement === field)));
+        document.getElementById("box").addEventListener("change", (e) => say("box " + e.target.checked));
+        </script>"#;
+
+    fn page(tx: UnboundedSender<Msg>) -> Page {
+        let jar = crate::profile::Profile::ephemeral().cookie_jar("default").unwrap();
+        let cache = Arc::new(crate::cache::HttpCache::disabled());
+        let blocker = Arc::new(crate::blocker::Blocker::disabled());
+        let http = crate::net::client(jar, cache, blocker).unwrap();
+        let engine = Engine::new(http, tx).with_js(crate::js::builtin(), true);
+        crate::js::take_console();
+        engine.page(PAGE, &Url::parse("https://lineal.test/start").unwrap(), 60, 20)
+    }
+
+    fn said() -> Vec<String> {
+        crate::js::take_console().into_iter().map(|l| l.text).collect()
+    }
+
+    fn navigations(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>) -> usize {
+        let mut count = 0;
+        while let Ok(msg) = rx.try_recv() {
+            count += matches!(msg, Msg::Navigate(_)) as usize;
+        }
+        count
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_script_can_cancel_a_link_and_route_instead() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut page = page(tx);
+        page.paint();
+        assert!(page.focus_next(true), "the link takes focus");
+        page.activate_focused();
+        assert_eq!(said(), ["link click, trusted true"]);
+        assert_eq!(navigations(&mut rx), 0, "the default (following the link) was cancelled");
+        assert_eq!(page.script_location().unwrap().path(), "/routed");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn typing_reaches_scripts_and_a_cancelled_key_types_nothing() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut page = page(tx);
+        page.focus_next(true);
+        page.focus_next(true); // the text field
+        for c in ["a", "x", "b"] {
+            page.key(Key::Character(c.into()), Some(c), Modifiers::empty());
+        }
+        assert_eq!(said(), ["focus, active is field: true", "input a", "input ab"]);
+        // Enter submits the form; the page's handler cancels that and reads what was typed.
+        page.key(Key::Enter, None, Modifiers::empty());
+        assert_eq!(said(), ["submit q=ab by null"]);
+        assert_eq!(navigations(&mut rx), 0);
+        // Leaving the field reports the change.
+        page.focus_next(true);
+        assert_eq!(said(), ["change ab"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ticking_a_box_and_pressing_the_button() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut page = page(tx);
+        page.paint(); // activating by keyboard clicks where the element is drawn
+        for _ in 0..3 {
+            page.focus_next(true);
+        }
+        said(); // (focus events are checked elsewhere)
+        page.activate_focused(); // the checkbox
+        assert_eq!(said(), ["box true"]);
+        page.focus_next(true);
+        said();
+        page.activate_focused(); // the submit button
+        assert_eq!(said(), ["submit q= by go"]);
+        assert_eq!(navigations(&mut rx), 0);
     }
 }

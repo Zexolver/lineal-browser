@@ -31,6 +31,8 @@ struct State {
     /// Module sources fetched ahead of the engine asking for them, by address. An entry is
     /// taken out when the engine loads it (the engine keeps the compiled module itself).
     modules: std::collections::HashMap<String, Result<String, String>>,
+    /// What scripts decided about the user event being delivered: may its default action run?
+    event_default: bool,
     /// Answers to `fetch()` calls that the script hasn't collected yet.
     fetches: std::collections::HashMap<u64, Result<FetchResponse, String>>,
     next_fetch: u64,
@@ -409,6 +411,20 @@ impl js::Host for PageHost<'_> {
                 }
                 Value::Undefined
             }
+            op::FOCUS => {
+                let id = id_arg(args, 0)?;
+                self.node(id)?;
+                self.doc.set_focus_to(id);
+                Value::Undefined
+            }
+            op::BLUR => {
+                self.doc.clear_focus();
+                Value::Undefined
+            }
+            op::EVENT_RESULT => {
+                self.state.event_default = args.first().is_none_or(Value::truthy);
+                Value::Undefined
+            }
             op::RUN_SCRIPT => {
                 self.state.requested.push(id_arg(args, 0)?);
                 Value::Undefined
@@ -662,6 +678,7 @@ impl Scripting {
             fetcher,
             import_map: js::modules::ImportMap::default(),
             modules: std::collections::HashMap::new(),
+            event_default: true,
             fetches: std::collections::HashMap::new(),
             next_fetch: 1,
         };
@@ -900,6 +917,22 @@ impl Scripting {
         self.glue(doc, &format!("__lineal.script(null){done}"));
     }
 
+    /// Delivers a user event to the page's scripts (`node`: its target, or the window).
+    /// `init` is a JavaScript object literal with the event's details. Returns whether the
+    /// event's usual effect (following a link, typing a character...) should still happen.
+    pub fn dispatch(&mut self, doc: &mut BaseDocument, node: Option<NodeId>, kind: &str, init: &str) -> bool {
+        self.state.event_default = true;
+        let target = node.map(|n| n.as_u64().to_string()).unwrap_or_else(|| "null".into());
+        self.glue(doc, &format!("__lineal.dispatch({target}, {}, {init})", json_string(kind)));
+        self.state.event_default
+    }
+
+    /// The usual effect of a user event has happened: scripts hear about what it changed
+    /// (`change` on a ticked checkbox, for instance).
+    pub fn after_default(&mut self, doc: &mut BaseDocument) {
+        self.glue(doc, "__lineal.afterDefault()");
+    }
+
     /// Runs `code` in the page; what it throws is reported like any script error.
     pub fn run_code(&mut self, doc: &mut BaseDocument, code: &str) {
         if let Err(JsError::Thrown(message)) = self.eval(doc, "lineal:--js", code) {
@@ -977,6 +1010,11 @@ impl Scripting {
         Some(std::time::Duration::from_secs_f64(wait / 1000.0))
     }
 
+    /// The page's address as scripts see it (`history.pushState` changes it without loading).
+    pub fn location(&self) -> &Url {
+        &self.state.url
+    }
+
     /// Where a script asked to navigate, if it did.
     pub fn take_navigation(&mut self) -> Option<(Url, bool)> {
         self.state.navigate.take()
@@ -984,7 +1022,7 @@ impl Scripting {
 }
 
 /// A JavaScript string literal for `s`.
-fn json_string(s: &str) -> String {
+pub(crate) fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
