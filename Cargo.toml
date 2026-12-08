@@ -19,6 +19,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 url = "2.5"
 cookie_store = "0.22"
 httpdate = "1"
+# Brave's ad blocker. Without `single-thread` the engine is Send + Sync, which our async fetches need.
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 ring = "0.17"
 unicode-width = "0.2"
 encoding_rs = "0.8.42"

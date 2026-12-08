@@ -1,6 +1,7 @@
 //! Lineal: a lightweight web browser for the terminal.
 
 mod app;
+mod blocker;
 mod cache;
 mod editor;
 mod engine;
@@ -14,6 +15,7 @@ mod ui;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -37,6 +39,8 @@ Options:
   -p, --profile NAME use a separate profile (own cookies); default: `default`
   -c, --container NAME  use a container inside the profile (own cookies); default: `default`
       --private      keep nothing on disk (no profile)
+      --no-blocking  don't block ads and trackers
+      --update-filters  download the ad-blocking filter lists now, then exit
   -h, --help         show this help
   -V, --version      show the version
 
@@ -61,6 +65,8 @@ struct Args {
     profile: Option<String>,
     container: Option<String>,
     private: bool,
+    blocking: bool,
+    update_filters: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -71,6 +77,8 @@ fn parse_args() -> Result<Args, String> {
         profile: None,
         container: None,
         private: false,
+        blocking: true,
+        update_filters: false,
     };
     let mut words = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -93,6 +101,8 @@ fn parse_args() -> Result<Args, String> {
             }
             "-p" | "--profile" => args.profile = Some(it.next().ok_or("--profile needs a name")?),
             "-c" | "--container" => args.container = Some(it.next().ok_or("--container needs a name")?),
+            "--no-blocking" => args.blocking = false,
+            "--update-filters" => args.update_filters = true,
             "--private" => args.private = true,
             "--" => words.extend(it.by_ref()),
             s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option: {s}")),
@@ -120,6 +130,21 @@ fn main() -> ExitCode {
         if args.input.is_empty() { std::env::var("LINEAL_HOME").unwrap_or_default() } else { args.input.clone() };
     let req = app::resolve_input(&input, &search);
 
+    if args.update_filters {
+        return match runtime_for_update() {
+            Ok(rt) => match rt.block_on(update_filters()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("lineal: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(e) => {
+                eprintln!("lineal: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // The browser uses the `default` profile unless told otherwise; dumps stay ephemeral unless
     // a profile or container is named, so scripts and benchmarks start from a clean slate.
     let named = args.profile.is_some() || args.container.is_some();
@@ -150,8 +175,10 @@ fn main() -> ExitCode {
         }
     };
     let result = match args.output {
-        Output::Browser => runtime.block_on(run(req, search, profile, &container)).map_err(|e| e.to_string()),
-        _ => runtime.block_on(dump(req, &search, args.width, args.output, profile, &container)),
+        Output::Browser => {
+            runtime.block_on(run(req, search, profile, &container, args.blocking)).map_err(|e| e.to_string())
+        }
+        _ => runtime.block_on(dump(req, &search, args.width, args.output, profile, &container, args.blocking)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -162,10 +189,24 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(start: Request, search: String, profile: profile::Profile, container: &str) -> io::Result<()> {
+fn runtime_for_update() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build()
+}
+
+async fn run(
+    start: Request,
+    search: String,
+    profile: profile::Profile,
+    container: &str,
+    blocking: bool,
+) -> io::Result<()> {
     let jar = profile.cookie_jar(container).map_err(io::Error::other)?;
     let cache = profile.http_cache(container).map_err(io::Error::other)?;
-    let client = net::client(jar.clone(), cache).map_err(io::Error::other)?;
+    let blocker = Arc::new(if blocking { blocker::Blocker::loading() } else { blocker::Blocker::disabled() });
+    if blocking {
+        start_blocking(blocker.clone());
+    }
+    let client = net::client(jar.clone(), cache, blocker).map_err(io::Error::other)?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     // ratatui's hook (installed by `init`) restores the screen, then runs this one.
     let previous = std::panic::take_hook();
@@ -234,6 +275,42 @@ async fn run(start: Request, search: String, profile: profile::Profile, containe
     result
 }
 
+/// Loads the filter lists in the background, then keeps them up to date: missing or old lists
+/// are downloaded and the blocker reloads. Never delays the UI.
+fn start_blocking(blocker: Arc<blocker::Blocker>) {
+    let Some(dir) = blocker::filters_dir() else {
+        let _ = tokio::task::spawn_blocking(move || blocker.load_from(std::path::Path::new("")));
+        return;
+    };
+    tokio::spawn(async move {
+        let dir2 = dir.clone();
+        let b = blocker.clone();
+        let _ = tokio::task::spawn_blocking(move || b.load_from(&dir2)).await;
+        let updated = blocker::update_lists(&dir, blocker::MAX_AGE, false).await;
+        if updated.iter().any(|(_, u)| matches!(u, blocker::Update::Downloaded(_))) {
+            let _ = tokio::task::spawn_blocking(move || blocker.load_from(&dir)).await;
+        }
+    });
+}
+
+/// `--update-filters`: download every list now and say what happened.
+async fn update_filters() -> Result<(), String> {
+    let dir = blocker::filters_dir().ok_or("cannot find a data folder (set LINEAL_DATA)")?;
+    let mut failed = false;
+    for (name, result) in blocker::update_lists(&dir, blocker::MAX_AGE, true).await {
+        match result {
+            blocker::Update::Downloaded(bytes) => println!("{name}: {}", app::human_size(bytes as u64)),
+            blocker::Update::UpToDate => println!("{name}: up to date"),
+            blocker::Update::Failed(e) => {
+                failed = true;
+                println!("{name}: FAILED ({e})");
+            }
+        }
+    }
+    println!("filters folder: {}", dir.display());
+    if failed { Err("some lists could not be downloaded".into()) } else { Ok(()) }
+}
+
 /// `--dump`, `--dump-html`, `--source`: load one page, wait for its stylesheets, print it.
 async fn dump(
     mut req: Request,
@@ -242,10 +319,23 @@ async fn dump(
     output: Output,
     profile: profile::Profile,
     container: &str,
+    blocking: bool,
 ) -> Result<(), String> {
     let jar = profile.cookie_jar(container)?;
     let cache = profile.http_cache(container)?;
-    let client = net::client(jar.clone(), cache).map_err(|e| e.to_string())?;
+    // A dump uses whatever lists are on disk, loaded up front so the output reflects them.
+    let blocker = Arc::new(if blocking { blocker::Blocker::loading() } else { blocker::Blocker::disabled() });
+    if blocking {
+        match blocker::filters_dir() {
+            Some(dir) => {
+                blocker.load_from(&dir);
+            }
+            None => {
+                blocker.load_from(std::path::Path::new(""));
+            }
+        }
+    }
+    let client = net::client(jar.clone(), cache, blocker.clone()).map_err(|e| e.to_string())?;
     let doc = loop {
         if pages::is_internal(&req.url) {
             match pages::about(&req.url, search) {
@@ -278,6 +368,9 @@ async fn dump(
         let _ = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
+    if blocker.blocked() > 0 {
+        eprintln!("lineal: blocked {} ad/tracker request(s)", blocker.blocked());
+    }
     let grid = page.paint_full(5000);
     let text = match output {
         Output::Html => grid_html(&grid),

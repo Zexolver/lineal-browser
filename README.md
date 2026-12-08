@@ -25,6 +25,12 @@ Pure Rust apart from `ring`'s crypto.
 - History with instant back/forward, fragment links, downloads to `~/Downloads`
 - `--dump` renders any page as text; `--dump-html` exports the colored rendering as HTML
 - Fully static Linux binaries (no fontconfig, no OpenSSL)
+- Profiles (`-p NAME`) and containers (`-c NAME`): separate cookies and caches, like Firefox's
+  Multi-Account Containers; `--private` keeps nothing on disk
+- Persistent HTTP cache per container (reload revalidates)
+- Ad and tracker blocking with Brave's `adblock` engine and the uBlock Origin / EasyList lists,
+  downloaded in the background into `<data folder>/filters/` (put your own `*.txt` list there too);
+  `--no-blocking` turns it off, `--update-filters` refreshes the lists now
 
 ## Install
 

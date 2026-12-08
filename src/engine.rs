@@ -110,6 +110,7 @@ impl Engine {
                 client,
                 rt: tokio::runtime::Handle::current(),
                 pending: Arc::new(AtomicUsize::new(0)),
+                source: Mutex::new(None),
                 cache: Arc::new(Mutex::new(HashMap::new())),
             }),
             nav: Arc::new(Nav { tx: tx.clone() }),
@@ -125,6 +126,7 @@ impl Engine {
 
     pub fn page(&self, html: &str, url: &Url, cols: usize, rows: usize) -> Page {
         let (w, h) = viewport_px(cols, rows);
+        *self.net.source.lock().unwrap() = Some(url.clone());
         let config = DocumentConfig {
             viewport: Some(Viewport::new(w, h, 1.0, ColorScheme::Light)),
             base_url: Some(url.to_string()),
@@ -533,6 +535,8 @@ struct Net {
     client: crate::net::Http,
     rt: tokio::runtime::Handle,
     pending: Arc<AtomicUsize>,
+    /// The page being loaded: filter rules depend on who is asking.
+    source: Mutex<Option<Url>>,
     /// Recently fetched subresources, so going back and forth doesn't refetch stylesheets.
     cache: Arc<Mutex<HashMap<Url, Bytes>>>,
 }
@@ -571,27 +575,43 @@ impl NetProvider for Net {
             return;
         }
         let (client, pending, cache) = (self.client.clone(), self.pending.clone(), self.cache.clone());
+        let source = self.source.lock().unwrap().clone();
         pending.fetch_add(1, Ordering::Relaxed);
         self.rt.spawn(async move {
-            let result = match url.scheme() {
-                "http" | "https" => fetch_resource(&client, &request).await.map(|(u, b)| (u.to_string(), b)),
-                "data" => data_url(url.as_str()).map(|b| (url.to_string(), b)),
-                "file" => match url.to_file_path() {
-                    Ok(p) => tokio::fs::read(p).await.ok().map(|b| (url.to_string(), Bytes::from(b))),
-                    Err(_) => None,
-                },
-                _ => None,
-            };
-            if let Some((final_url, bytes)) = result {
-                {
-                    let mut c = cache.lock().unwrap();
-                    if c.len() > 200 {
-                        c.clear();
-                    }
-                    c.insert(url, bytes.clone());
+            // Ad and tracker requests are dropped before they are made.
+            client.blocker.wait_ready().await;
+            let blocked = client.blocker.should_block(&url, source.as_ref(), crate::blocker::kind_for(&url));
+            let result = if blocked {
+                None
+            } else {
+                match url.scheme() {
+                    "http" | "https" => fetch_resource(&client, &request).await.map(|(u, b)| (u.to_string(), b)),
+                    "data" => data_url(url.as_str()).map(|b| (url.to_string(), b)),
+                    "file" => match url.to_file_path() {
+                        Ok(p) => tokio::fs::read(p).await.ok().map(|b| (url.to_string(), Bytes::from(b))),
+                        Err(_) => None,
+                    },
+                    _ => None,
                 }
-                // Parsing CSS can take a while; keep it off the UI thread.
-                let _ = tokio::task::spawn_blocking(move || handler.bytes(final_url, bytes)).await;
+            };
+            match result {
+                Some((final_url, bytes)) => {
+                    {
+                        let mut c = cache.lock().unwrap();
+                        if c.len() > 200 {
+                            c.clear();
+                        }
+                        c.insert(url, bytes.clone());
+                    }
+                    // Parsing CSS can take a while; keep it off the UI thread.
+                    let _ = tokio::task::spawn_blocking(move || handler.bytes(final_url, bytes)).await;
+                }
+                // Blocked or failed: answer with an empty resource (an empty stylesheet, like a browser
+                // does). Blitz holds back layout until every stylesheet has answered, so silence
+                // would leave the whole page blank.
+                None => {
+                    let _ = tokio::task::spawn_blocking(move || handler.bytes(url.to_string(), Bytes::new())).await;
+                }
             }
             pending.fetch_sub(1, Ordering::Relaxed);
         });
@@ -730,6 +750,7 @@ mod input_tests {
             crate::net::client(
                 crate::profile::Profile::ephemeral().cookie_jar("default").unwrap(),
                 std::sync::Arc::new(crate::cache::HttpCache::disabled()),
+                std::sync::Arc::new(crate::blocker::Blocker::disabled()),
             )
             .unwrap(),
             tx,
@@ -768,6 +789,7 @@ mod submit_tests {
                 crate::net::client(
                     crate::profile::Profile::ephemeral().cookie_jar("default").unwrap(),
                     std::sync::Arc::new(crate::cache::HttpCache::disabled()),
+                    std::sync::Arc::new(crate::blocker::Blocker::disabled()),
                 )
                 .unwrap(),
                 tx,
@@ -786,5 +808,53 @@ mod submit_tests {
             }
             assert_eq!(got, Some(format!("{action}?q=x")));
         }
+    }
+}
+
+#[cfg(test)]
+mod blocked_resource_tests {
+    use super::*;
+
+    /// Renders `html` and waits for its subresources; returns the page text.
+    async fn render(blocker: crate::blocker::Blocker, html: &str) -> String {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let jar = crate::profile::Profile::ephemeral().cookie_jar("default").unwrap();
+        let cache = std::sync::Arc::new(crate::cache::HttpCache::disabled());
+        let http = crate::net::client(jar, cache, std::sync::Arc::new(blocker)).unwrap();
+        let engine = Engine::new(http, tx);
+        let mut page = engine.page(html, &Url::parse("https://news.example.org/").unwrap(), 40, 10);
+        for _ in 0..200 {
+            if engine.pending() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        page.paint().text()
+    }
+
+    fn blocker_with(rules: &str) -> crate::blocker::Blocker {
+        let dir = std::env::temp_dir().join(format!("lineal-engine-block-{}-{}", std::process::id(), rules.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.txt"), rules).unwrap();
+        let b = crate::blocker::Blocker::loading();
+        b.load_from(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        b
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blocked_stylesheet_does_not_blank_the_page() {
+        let html = "<link rel=stylesheet href=\"https://ads.example.net/ad.css\"><p>still here</p>";
+        let text = render(blocker_with("||ads.example.net^\n"), html).await;
+        assert!(text.contains("still here"), "{text:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failing_stylesheet_does_not_blank_the_page() {
+        // Nothing listens on port 1: the connection is refused straight away.
+        let html = "<link rel=stylesheet href=\"http://127.0.0.1:1/missing.css\"><p>still here</p>";
+        let text = render(crate::blocker::Blocker::disabled(), html).await;
+        assert!(text.contains("still here"), "{text:?}");
     }
 }

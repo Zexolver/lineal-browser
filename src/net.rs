@@ -9,6 +9,7 @@ use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_DISPOSITION, CONTENT_TYPE
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
+use crate::blocker::Blocker;
 use crate::cache::{Entry, HttpCache, Lookup};
 use crate::profile::Jar;
 
@@ -44,6 +45,7 @@ impl Request {
 pub struct Http {
     pub client: reqwest::Client,
     pub cache: Arc<HttpCache>,
+    pub blocker: Arc<Blocker>,
 }
 
 /// A fetched text document.
@@ -68,7 +70,7 @@ pub enum Outcome {
     Downloaded { path: PathBuf, bytes: u64 },
 }
 
-pub fn client(jar: Arc<Jar>, cache: Arc<HttpCache>) -> reqwest::Result<Http> {
+pub fn client(jar: Arc<Jar>, cache: Arc<HttpCache>, blocker: Arc<Blocker>) -> reqwest::Result<Http> {
     // Pure-Rust-friendly crypto (ring) instead of aws-lc, which needs cmake and is painful to cross-compile.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut headers = HeaderMap::new();
@@ -83,7 +85,17 @@ pub fn client(jar: Arc<Jar>, cache: Arc<HttpCache>) -> reqwest::Result<Http> {
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .build()?;
-    Ok(Http { client, cache })
+    Ok(Http { client, cache, blocker })
+}
+
+/// A bare client for Lineal's own downloads (filter lists): no cookies, no cache, no blocking.
+pub fn plain_client() -> reqwest::Result<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
+        .build()
 }
 
 /// `LANG=de_DE.UTF-8` -> `de-DE,de;q=0.9,en;q=0.5`.
@@ -416,7 +428,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lineal-net-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cache = Arc::new(HttpCache::open(dir.clone()));
-        let http = client(crate::profile::Profile::ephemeral().cookie_jar("default").unwrap(), cache).unwrap();
+        let http = client(
+            crate::profile::Profile::ephemeral().cookie_jar("default").unwrap(),
+            cache,
+            Arc::new(Blocker::disabled()),
+        )
+        .unwrap();
         let (addr, hits, conds) = test_server();
         let mut req = Request::get(Url::parse(&addr).unwrap());
         let text = |o: Outcome| match o {
