@@ -26,7 +26,7 @@ impl ImportMap {
                 })
                 .collect();
             // Longest key first, so the most specific prefix wins.
-            out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            out.sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
             out
         };
         let mut scopes: Vec<(String, Vec<(String, Url)>)> = match value.get("scopes") {
@@ -36,7 +36,7 @@ impl ImportMap {
                 .collect(),
             _ => Vec::new(),
         };
-        scopes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        scopes.sort_by_key(|scope| std::cmp::Reverse(scope.0.len()));
         Ok(ImportMap { imports: entries(value.get("imports")), scopes })
     }
 
