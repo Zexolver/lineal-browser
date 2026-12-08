@@ -487,7 +487,8 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
             for col in x0..x1 {
                 let cell = &mut grid.cells[row * grid.cols + col];
                 if free(cell) {
-                    *cell = crate::paint::Cell { ch: ' ', fg: [90, 90, 100], bg: [228, 228, 234], attrs: 0 };
+                    *cell =
+                        crate::paint::Cell { ch: ' ', fg: [90, 90, 100], bg: [228, 228, 234], attrs: 0, marks: [0; 2] };
                 }
             }
         }
@@ -871,5 +872,76 @@ mod blocked_resource_tests {
         let html = "<link rel=stylesheet href=\"http://127.0.0.1:1/missing.css\"><p>still here</p>";
         let text = render(crate::blocker::Blocker::disabled(), html).await;
         assert!(text.contains("still here"), "{text:?}");
+    }
+}
+
+#[cfg(test)]
+mod unicode_tests {
+    use super::*;
+
+    /// Renders `html` and returns the grid.
+    fn grid(html: &str) -> crate::paint::Grid {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let jar = crate::profile::Profile::ephemeral().cookie_jar("default").unwrap();
+        let cache = std::sync::Arc::new(crate::cache::HttpCache::disabled());
+        let blocker = std::sync::Arc::new(crate::blocker::Blocker::disabled());
+        let engine = Engine::new(crate::net::client(jar, cache, blocker).unwrap(), tx);
+        let mut page = engine.page(html, &Url::parse("about:blank").unwrap(), 60, 10);
+        page.paint()
+    }
+
+    /// The column of the first cell showing `ch`.
+    fn col_of(g: &crate::paint::Grid, ch: char) -> usize {
+        (0..g.rows)
+            .flat_map(|r| (0..g.cols).map(move |c| (c, r)))
+            .find(|&(c, r)| g.get(c, r).ch == ch)
+            .unwrap_or_else(|| panic!("{ch:?} not in {:?}", g.text()))
+            .0
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn characters_no_font_covers_still_render() {
+        let text = grid("<p>👍 🎉 🚀 日本語 한국어 नमस्ते สวัสดี 𝒜 ∑ → é Привет</p>").text();
+        assert!(!text.contains('\u{fffd}'), "{text:?}");
+        for part in ["👍 🎉 🚀", "日本語", "한국어", "नमस्ते", "สวัสดี", "𝒜 ∑ → é Привет"]
+        {
+            assert!(text.contains(part), "{part:?} missing from {text:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wide_characters_take_two_cells() {
+        let g = grid("<p>a日本|b👍|c</p>");
+        let a = col_of(&g, 'a');
+        assert_eq!(col_of(&g, '日'), a + 1);
+        assert_eq!(col_of(&g, '本'), a + 3);
+        assert_eq!(col_of(&g, '|'), a + 5);
+        assert_eq!(col_of(&g, 'b'), a + 6);
+        assert_eq!(col_of(&g, '👍'), a + 7);
+        assert_eq!(col_of(&g, 'c'), a + 10);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn invisible_characters_leave_no_gap() {
+        // heart + variation selector, thumbs-up + skin tone, family joined by zero-width joiners
+        let g = grid("<p>a❤\u{fe0f}b👍\u{1f3fd}c👨\u{200d}👩d</p>");
+        assert_eq!(g.text().trim(), "a❤b👍c👨👩d");
+        let a = col_of(&g, 'a');
+        assert_eq!(col_of(&g, 'b'), a + 2);
+        assert_eq!(col_of(&g, 'c'), a + 5);
+        assert_eq!(col_of(&g, 'd'), a + 10);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn combining_marks_join_the_character_before_them() {
+        // स + virama, त + vowel sign; then Thai consonant + vowel + tone mark
+        let g = grid("<p>a\u{938}\u{94d}\u{924}\u{947}|\u{e19}\u{e31}\u{e49}z</p>");
+        let a = col_of(&g, 'a');
+        let row = (0..g.rows).find(|&r| g.get(a, r).ch == 'a').unwrap();
+        assert_eq!(g.get(a + 1, row).symbol(), "\u{938}\u{94d}");
+        assert_eq!(g.get(a + 2, row).symbol(), "\u{924}\u{947}");
+        assert_eq!(g.get(a + 3, row).ch, '|');
+        assert_eq!(g.get(a + 4, row).symbol(), "\u{e19}\u{e31}\u{e49}");
+        assert_eq!(g.get(a + 5, row).ch, 'z');
     }
 }

@@ -202,7 +202,11 @@ fn blit(buf: &mut Buffer, grid: &Grid, area: Rect) {
                 cell.set_char(' ').set_style(st);
                 continue;
             }
-            cell.set_char(g.ch).set_style(st);
+            if g.marks == [0; 2] {
+                cell.set_char(g.ch).set_style(st);
+            } else {
+                cell.set_symbol(&g.symbol()).set_style(st);
+            }
             skip = w - 1;
         }
     }

@@ -52,9 +52,29 @@ pub fn char_for(blob_id: u64, gid: u32) -> Option<Option<char>> {
     Some(gid.checked_sub(1).and_then(|low| char::from_u32(font.plane << 16 | low)))
 }
 
-/// Cells a character takes: 0 (combining marks, format characters, controls), 1 or 2.
+/// Characters that never show: variation selectors, joiners, direction marks, soft hyphens,
+/// controls, and emoji skin-tone modifiers (terminals disagree on whether those merge with the
+/// emoji before them, so the plain emoji is the only thing that lines up everywhere).
+pub fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c as u32,
+            0xAD | 0x34F
+                | 0x61C
+                | 0x180B..=0x180F
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0xFE00..=0xFE0F
+                | 0xFEFF
+                | 0x1F3FB..=0x1F3FF
+                | 0xE0000..=0xE0FFF
+        )
+}
+
+/// Cells a character takes: 0 (combining marks and invisible characters), 1 or 2.
 pub fn cells(c: char) -> u16 {
-    c.width().unwrap_or(0) as u16
+    if invisible(c) { 0 } else { c.width().unwrap_or(0) as u16 }
 }
 
 fn build(plane: u32, last: u32, family: &str, upem: u16, narrow: u16, ascent: i16, descent: i16) -> Vec<u8> {
@@ -266,6 +286,20 @@ mod tests {
         assert_eq!(advance('\u{200d}'), 0.0); // zero-width joiner
         assert_eq!(advance('\u{fe0f}'), 0.0); // variation selector
         assert_eq!(advance('𝕏'), 1233.0); // plane 1, narrow
+        assert_eq!(advance('\u{1f3fd}'), 0.0); // skin-tone modifier: dropped, so no width
+        assert_eq!(advance('\u{947}'), 0.0); // Devanagari vowel sign (combining)
+    }
+
+    #[test]
+    fn invisible_characters_and_combining_marks_are_told_apart() {
+        for c in ['\u{fe0f}', '\u{200d}', '\u{200b}', '\u{ad}', '\u{1f3fb}', '\u{202e}', '\n'] {
+            assert!(invisible(c) && cells(c) == 0, "U+{:X}", c as u32);
+        }
+        // Combining marks take no cell either, but they are shown (on the character before them).
+        for c in ['\u{301}', '\u{947}', '\u{94d}', '\u{e31}'] {
+            assert!(!invisible(c) && cells(c) == 0, "U+{:X}", c as u32);
+        }
+        assert!(!invisible('a') && !invisible('日') && !invisible('👍'));
     }
 
     #[test]

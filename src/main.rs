@@ -400,7 +400,7 @@ fn grid_html(grid: &paint::Grid) -> String {
                 '<' => "&lt;".to_string(),
                 '>' => "&gt;".into(),
                 '&' => "&amp;".into(),
-                ch => ch.to_string(),
+                _ => c.symbol(),
             };
             out += &format!(
                 "<span style='color:rgb({},{},{});background:rgb({},{},{}){extra}'>{ch}</span>",

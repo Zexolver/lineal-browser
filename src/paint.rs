@@ -40,11 +40,29 @@ pub struct Cell {
     pub fg: [u8; 3],
     pub bg: [u8; 3],
     pub attrs: u8,
+    /// Up to two combining marks (accents, vowel signs) that sit on `ch`; 0 = none.
+    pub marks: [u16; 2],
+}
+
+impl Cell {
+    /// What the terminal should print in this cell: the character plus its combining marks.
+    pub fn symbol(&self) -> String {
+        let mut s = String::from(self.ch);
+        s.extend(self.marks.iter().filter(|&&m| m != 0).filter_map(|&m| char::from_u32(m as u32)));
+        s
+    }
+
+    /// Adds a combining mark if there is room (marks outside the BMP are dropped).
+    fn add_mark(&mut self, mark: char) {
+        if let (Ok(m), Some(slot)) = (u16::try_from(mark as u32), self.marks.iter_mut().find(|m| **m == 0)) {
+            *slot = m;
+        }
+    }
 }
 
 impl Default for Cell {
     fn default() -> Self {
-        Cell { ch: ' ', fg: [0, 0, 0], bg: [255, 255, 255], attrs: 0 }
+        Cell { ch: ' ', fg: [0, 0, 0], bg: [255, 255, 255], attrs: 0, marks: [0; 2] }
     }
 }
 
@@ -69,12 +87,12 @@ impl Grid {
             let mut line = String::new();
             let mut skip = false;
             for col in 0..self.cols {
-                let ch = self.get(col, row).ch;
+                let cell = self.get(col, row);
                 if std::mem::take(&mut skip) {
                     continue;
                 }
-                skip = crate::idfont::cells(ch) == 2;
-                line.push(ch);
+                skip = crate::idfont::cells(cell.ch) == 2;
+                line += &cell.symbol();
             }
             let line = line.replace(['▀', '▔', '▁', '▏', '▕'], " ");
             s += line.trim_end();
@@ -460,9 +478,9 @@ fn compose(cols: usize, rows: usize, canvas: &Canvas, mut text: Vec<Text>, hline
             let (x0, x1) = ((col as f64 * CELL_W) as usize, ((col + 1) as f64 * CELL_W) as usize);
             let (top, bottom) = (canvas.avg(x0, y0, x1, ym), canvas.avg(x0, ym, x1, y1));
             cells.push(if distance(top, bottom) < 24 {
-                Cell { ch: ' ', fg: top, bg: canvas.avg(x0, y0, x1, y1), attrs: 0 }
+                Cell { ch: ' ', fg: top, bg: canvas.avg(x0, y0, x1, y1), attrs: 0, marks: [0; 2] }
             } else {
-                Cell { ch: '▀', fg: top, bg: bottom, attrs: 0 }
+                Cell { ch: '▀', fg: top, bg: bottom, attrs: 0, marks: [0; 2] }
             });
         }
     }
@@ -476,30 +494,47 @@ fn compose(cols: usize, rows: usize, canvas: &Canvas, mut text: Vec<Text>, hline
         let Some(&(_, _, row)) = line_rows.get(line) else { break };
         placed.push((row, t.x, t));
     }
-    // Left to right along each row, never putting a glyph on the column of the one before it:
-    // proportional fonts (fallbacks, form fields) and sub-pixel drift would otherwise overwrite.
+    // Left to right along each row, never putting a glyph on the columns of the one before it:
+    // proportional fonts (form fields) and sub-pixel drift would otherwise overwrite.
     placed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let mut last: Option<(usize, usize)> = None; // (row, col)
-    for (row, x, t) in placed {
+    let mut last: Option<(usize, usize, usize)> = None; // (row, col, width in cells)
+    for (i, &(row, x, t)) in placed.iter().enumerate() {
+        // Invisible characters take no cell. The shaper leaves a zero-width space glyph in their
+        // place, which shows up here as a space sharing its position with the next glyph.
+        let shares_x = placed.get(i + 1).is_some_and(|&(r, nx, _)| r == row && (nx - x).abs() < 0.5);
+        if crate::idfont::invisible(t.ch) || (t.ch == ' ' && shares_x) {
+            continue;
+        }
+        let width = crate::idfont::cells(t.ch) as usize;
+        if width == 0 {
+            // A combining mark belongs to the character before it.
+            if let Some((r, c, _)) = last
+                && r == row
+                && cells[r * cols + c].ch != ' '
+            {
+                cells[r * cols + c].add_mark(t.ch);
+            }
+            continue;
+        }
         // The small bias keeps glyphs sitting a hair before a half cell on the same side.
         let mut col = (x / CELL_W + 0.1).round().max(0.0) as usize;
-        if let Some((r, c)) = last
+        if let Some((r, c, w)) = last
             && r == row
-            && col <= c
+            && col < c + w
         {
-            col = c + 1;
+            col = c + w;
         }
         if col >= cols {
             continue;
         }
-        last = Some((row, col));
+        last = Some((row, col, width));
         if t.ch == ' ' {
             continue;
         }
         let (x0, x1) = ((col as f64 * CELL_W) as usize, ((col + 1) as f64 * CELL_W) as usize);
         let qx = (x1 - x0) / 4;
         let bg = canvas.avg(x0 + qx, t.baseline - 9.0, x1 - qx, t.baseline - 1.0);
-        cells[row * cols + col] = Cell { ch: t.ch, fg: t.rgb, bg, attrs: t.attrs };
+        cells[row * cols + col] = Cell { ch: t.ch, fg: t.rgb, bg, attrs: t.attrs, marks: [0; 2] };
     }
     let mut grid = Grid { cols, rows, cells, map };
     draw_lines(&mut grid, hlines, vlines);
