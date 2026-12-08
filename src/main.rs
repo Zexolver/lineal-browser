@@ -5,8 +5,7 @@ mod blocker;
 mod cache;
 mod editor;
 mod engine;
-#[cfg(target_os = "linux")]
-mod fonts;
+mod idfont;
 mod net;
 mod pages;
 mod paint;

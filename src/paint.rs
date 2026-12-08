@@ -65,7 +65,17 @@ impl Grid {
     pub fn text(&self) -> String {
         let mut s = String::new();
         for row in 0..self.rows {
-            let line: String = (0..self.cols).map(|c| self.get(c, row).ch).collect();
+            // A double-width character also owns the cell after it, which is not printed.
+            let mut line = String::new();
+            let mut skip = false;
+            for col in 0..self.cols {
+                let ch = self.get(col, row).ch;
+                if std::mem::take(&mut skip) {
+                    continue;
+                }
+                skip = crate::idfont::cells(ch) == 2;
+                line.push(ch);
+            }
             let line = line.replace(['▀', '▔', '▁', '▏', '▕'], " ");
             s += line.trim_end();
             s.push('\n');
@@ -233,7 +243,8 @@ impl PaintScene for TermScene<'_> {
             _ => [0, 0, 0],
         };
         let clip = self.clip();
-        let (map, bold) = self.fonts.entry((font.data.id(), font.index)).or_insert_with(|| font_info(font));
+        let blob = font.data.id();
+        let (map, bold) = self.fonts.entry((blob, font.index)).or_insert_with(|| font_info(font));
         let mut attrs = 0;
         if *bold || embolden.x > 0.0 {
             attrs |= attr::BOLD;
@@ -252,7 +263,12 @@ impl PaintScene for TermScene<'_> {
             if p.x < -CELL_W / 2.0 || p.x >= self.cols as f64 * CELL_W || p.y < 0.0 || p.y > self.height + CELL_H {
                 continue;
             }
-            let ch = map.get(&g.id).copied().unwrap_or('\u{fffd}');
+            // Our identity fonts encode the character in the glyph number; real fonts need the map.
+            let ch = match crate::idfont::char_for(blob, g.id) {
+                Some(c) => c,
+                None => map.get(&g.id).copied(),
+            }
+            .unwrap_or('\u{fffd}');
             self.text.push(Text { x: p.x, ch, rgb, attrs, baseline: p.y });
         }
     }
@@ -266,6 +282,9 @@ impl PaintScene for TermScene<'_> {
 fn font_info(font: &FontData) -> FontInfo {
     let mut map = HashMap::new();
     let mut bold = false;
+    if crate::idfont::char_for(font.data.id(), 0).is_some() {
+        return (map, bold); // identity font: no table needed
+    }
     if let Ok(f) = skrifa::FontRef::from_index(font.data.data(), font.index) {
         for (cp, gid) in f.charmap().mappings() {
             if let Some(c) = char::from_u32(cp) {

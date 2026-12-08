@@ -46,7 +46,8 @@ impl Engine {
     pub fn new(client: crate::net::Http, tx: UnboundedSender<Msg>) -> Engine {
         let mut font_ctx = parley::FontContext {
             source_cache: SourceCache::new_shared(),
-            collection: Collection::new(CollectionOptions { shared: true, system_fonts: true }),
+            // No system fonts: the identity fonts below cover every character, the same on every machine.
+            collection: Collection::new(CollectionOptions { shared: true, system_fonts: false }),
         };
         let mut ours = Vec::new();
         for font in [FONT_REGULAR, FONT_BOLD] {
@@ -55,8 +56,23 @@ impl Engine {
         }
         ours.dedup();
         font_ctx.collection.register_fonts(Blob::new(Arc::new(blitz_dom::BULLET_FONT) as _), None);
-        #[cfg(target_os = "linux")]
-        crate::fonts::register_fallbacks(&mut font_ctx.collection);
+        // Everything the bundled font lacks (other scripts, emoji, symbols) is covered by generated
+        // "identity" fonts on the same grid; see `idfont`.
+        let grid = skrifa::FontRef::new(FONT_REGULAR).ok().and_then(|f| {
+            use skrifa::MetadataProvider;
+            let (size, loc) = (skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+            let m = f.metrics(size, loc);
+            let cell = f.glyph_metrics(size, loc).advance_width(f.charmap().map('M')?)?;
+            Some((m.units_per_em, cell as u16, m.ascent as i16, m.descent as i16))
+        });
+        let (upem, cell, ascent, descent) = grid.unwrap_or((2048, 1233, 1901, -483));
+        let mut identity = Vec::new();
+        let mut identity_names = String::new();
+        for font in crate::idfont::fonts(upem, cell, ascent, descent) {
+            let families = font_ctx.collection.register_fonts(font.blob.clone(), None);
+            identity.extend(families.into_iter().map(|(id, _)| id));
+            identity_names += &format!(", '{}'", font.family);
+        }
         // Our font comes first for every generic family too, so text that doesn't go through the
         // page stylesheet (form fields use a built-in `sans-serif`) still lands on the grid.
         // System fonts stay behind it as fallbacks for scripts it doesn't cover.
@@ -71,8 +87,7 @@ impl Engine {
             GenericFamily::Cursive,
             GenericFamily::Fantasy,
         ] {
-            let rest: Vec<_> = font_ctx.collection.generic_families(generic).filter(|f| !ours.contains(f)).collect();
-            font_ctx.collection.set_generic_families(generic, ours.iter().copied().chain(rest));
+            font_ctx.collection.set_generic_families(generic, ours.iter().chain(&identity).copied());
         }
         // Pick the font size whose advance is exactly one cell wide.
         let advance = skrifa::FontRef::new(FONT_REGULAR)
@@ -96,7 +111,7 @@ impl Engine {
         // rows even when a table has no borders, and 1-2px spacing is invisible in a terminal anyway.
         let ua_css = format!(
             "*, *::before, *::after, input, textarea, select, button {{ \
-                font-family: '{FONT_FAMILY}' !important; font-size: {font_size:.4}px !important; \
+                font-family: '{FONT_FAMILY}'{identity_names} !important; font-size: {font_size:.4}px !important; \
                 line-height: {CELL_H}px !important; letter-spacing: 0 !important; word-spacing: 0 !important; }} \
              a:focus, button:focus, select:focus, [tabindex]:focus, input[type=submit]:focus, \
              input[type=button]:focus, input[type=checkbox]:focus, input[type=radio]:focus {{ \
