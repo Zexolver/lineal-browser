@@ -1484,6 +1484,7 @@ dependencies = [
  "ring",
  "rquickjs",
  "rustls",
+ "serde_json",
  "skrifa",
  "tokio",
  "unicode-width",

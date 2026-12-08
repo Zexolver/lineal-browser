@@ -25,6 +25,12 @@ struct State {
     stale_layout: bool,
     /// Script elements that running code added to the page and that need fetching.
     requested: Vec<NodeId>,
+    fetcher: Box<dyn Fetcher>,
+    /// The page's import map (empty if it has none).
+    import_map: js::modules::ImportMap,
+    /// Module sources fetched ahead of the engine asking for them, by address. An entry is
+    /// taken out when the engine loads it (the engine keeps the compiled module itself).
+    modules: std::collections::HashMap<String, Result<String, String>>,
 }
 
 impl State {
@@ -39,7 +45,13 @@ pub struct Scripting {
     state: State,
     /// Uncaught errors from the page's scripts (also in the console).
     pub errors: Vec<String>,
-    fetcher: Box<dyn Fetcher>,
+    /// Things the user should know that are Lineal's doing, not the page's.
+    pub notices: Vec<String>,
+    /// Whether the engine can run ES modules at all.
+    engine_modules: bool,
+    /// Module addresses asked of the network so far, and how many haven't answered.
+    module_wanted: std::collections::HashSet<Url>,
+    module_pending: usize,
     /// The parser's scripts still to run, in order.
     queue: std::collections::VecDeque<Queued>,
     /// Scripts added by scripts, waiting for their text.
@@ -115,6 +127,24 @@ impl PageHost<'_> {
 }
 
 impl js::Host for PageHost<'_> {
+    fn resolve_module(&mut self, specifier: &str, referrer: &str) -> Result<String, String> {
+        // An inline module's "address" is the page's, with a marker after `#`.
+        let base = Url::parse(referrer).unwrap_or_else(|_| self.state.url.clone());
+        self.state.import_map.resolve(specifier, &base).map(|url| url.to_string())
+    }
+
+    fn load_module(&mut self, url: &str) -> Result<String, String> {
+        if let Some(fetched) = self.state.modules.remove(url) {
+            return fetched.map_err(|why| format!("Could not load the module {url}: {why}"));
+        }
+        // Not fetched ahead (named only at run time): fetch it now if that's possible.
+        let parsed = Url::parse(url).map_err(|e| e.to_string())?;
+        match self.state.fetcher.fetch_now(&parsed) {
+            Some(result) => result.map_err(|why| format!("Could not load the module {url}: {why}")),
+            None => Err(format!("The module {url} was not loaded ahead of time")),
+        }
+    }
+
     fn call(&mut self, op: u32, args: &[Value]) -> Result<Value, String> {
         Ok(match op {
             op::NOW => Value::Num(self.state.now()),
@@ -474,11 +504,19 @@ pub enum ScriptEvent {
 /// How scripts get at the network. Answers come back as [`ScriptEvent`]s, through the app.
 pub trait Fetcher {
     fn fetch(&self, url: Url);
+
+    /// Fetches right now, blocking, for a module the engine asks for that wasn't fetched ahead
+    /// (one named only at run time by `import(...)`). `None` if blocking isn't possible here.
+    fn fetch_now(&self, _url: &Url) -> Option<Result<String, String>> {
+        None
+    }
 }
 
 /// A script waiting its turn.
 struct Queued {
     node: NodeId,
+    /// An ES module rather than a classic script.
+    module: bool,
     /// `None`: inline; the text is read when its turn comes (an earlier script may change it).
     src: Option<Url>,
     /// Added by a script rather than the parser: runs when it arrives, in no particular order,
@@ -510,6 +548,9 @@ impl Scripting {
             navigate: None,
             stale_layout: false,
             requested: Vec::new(),
+            fetcher,
+            import_map: js::modules::ImportMap::default(),
+            modules: std::collections::HashMap::new(),
         };
         // The runtime's first act is `dom.js`, which already talks to the page.
         let created = js::with_host(&mut PageHost { doc, state: &mut state }, || (engine.create)());
@@ -525,7 +566,10 @@ impl Scripting {
             rt,
             state,
             errors: Vec::new(),
-            fetcher,
+            notices: Vec::new(),
+            engine_modules: engine.modules,
+            module_wanted: std::collections::HashSet::new(),
+            module_pending: 0,
             queue: std::collections::VecDeque::new(),
             dynamic: Vec::new(),
             arrived: std::collections::HashMap::new(),
@@ -544,6 +588,13 @@ impl Scripting {
         result
     }
 
+    fn eval_module(&mut self, doc: &mut BaseDocument, url: &str, source: &str) -> Result<(), JsError> {
+        let Scripting { rt, state, .. } = self;
+        let result = js::with_host(&mut PageHost { doc, state }, || rt.eval_module(url, source));
+        self.start_requested(doc);
+        result
+    }
+
     /// Runs glue code that must not fail; a failure here is a bug in `dom.js`, so it is reported.
     fn glue(&mut self, doc: &mut BaseDocument, source: &str) {
         if let Err(e) = self.eval(doc, "lineal:glue", source) {
@@ -556,22 +607,42 @@ impl Scripting {
         for node in std::mem::take(&mut self.state.requested) {
             let src = doc.get_node(node).and_then(|n| n.attr(LocalName::from("src")));
             let Some(url) = src.and_then(|s| self.state.url.join(s).ok()) else { continue };
-            self.dynamic.push(Queued { node, src: Some(url.clone()), dynamic: true });
+            self.dynamic.push(Queued { node, module: false, src: Some(url.clone()), dynamic: true });
             if !self.arrived.contains_key(&url) {
-                self.fetcher.fetch(url);
+                self.state.fetcher.fetch(url);
             }
         }
     }
 
-    /// Queues the parser's scripts: classic ones first, then the deferred ones, each group in
-    /// document order (all of them run after parsing here, which is what `defer` asks for).
+    /// Queues the parser's scripts: classic ones first, then the deferred ones and the modules,
+    /// each group in document order (all of them run after parsing here, which is what `defer`
+    /// and modules ask for anyway).
     fn enqueue_page_scripts(&mut self, doc: &mut BaseDocument) {
         let scripts: Vec<NodeId> = doc.query_selector_all("script").map(|ids| ids.to_vec()).unwrap_or_default();
         let mut deferred = Vec::new();
+        let mut skipped_modules = 0;
         for node in scripts {
             let Some(el) = doc.get_node(node) else { continue };
-            if !is_classic(el.attr(LocalName::from("type"))) {
-                continue; // modules come in a later step; data blocks never run
+            let has = |name: &str| el.attr(LocalName::from(name)).is_some();
+            let kind = el.attr(LocalName::from("type")).unwrap_or("").trim().to_ascii_lowercase();
+            if kind == "importmap" {
+                // Only the first one counts, and only before any module has been asked for.
+                if self.module_wanted.is_empty() {
+                    match js::modules::ImportMap::parse(&el.text_content(), &self.state.url) {
+                        Ok(map) => self.state.import_map = map,
+                        Err(e) => self.notices.push(e),
+                    }
+                }
+                continue;
+            }
+            let module = kind == "module";
+            if module && !self.engine_modules {
+                skipped_modules += 1;
+                continue;
+            }
+            // `nomodule` scripts are the fallback for engines without modules.
+            if !module && (!is_classic(Some(&kind)) || (has("nomodule") && self.engine_modules)) {
+                continue; // data blocks never run
             }
             let src = match el.attr(LocalName::from("src")) {
                 Some(src) => match self.state.url.join(src) {
@@ -580,15 +651,46 @@ impl Scripting {
                 },
                 None => None,
             };
-            let has = |name: &str| el.attr(LocalName::from(name)).is_some();
-            let later = src.is_some() && (has("defer") || has("async"));
-            if let Some(url) = &src {
-                self.fetcher.fetch(url.clone());
+            let later = module || (src.is_some() && (has("defer") || has("async")));
+            match (&src, module) {
+                (Some(url), true) => self.want_module(url.clone()),
+                (Some(url), false) => self.state.fetcher.fetch(url.clone()),
+                // An inline module's imports can be fetched while earlier scripts run.
+                (None, true) => {
+                    let text = el.text_content();
+                    let base = self.state.url.clone();
+                    self.want_imports_of(&text, &base);
+                }
+                (None, false) => {}
             }
-            let queued = Queued { node, src, dynamic: false };
+            let queued = Queued { node, module, src, dynamic: false };
             if later { deferred.push(queued) } else { self.queue.push_back(queued) }
         }
         self.queue.extend(deferred);
+        if skipped_modules > 0 {
+            self.notices.push(format!(
+                "This build's JavaScript engine cannot load ES modules yet: {skipped_modules} module script(s) on this page did not run"
+            ));
+        }
+    }
+
+    /// Asks the network for a module, once.
+    fn want_module(&mut self, url: Url) {
+        if self.module_wanted.insert(url.clone()) {
+            self.module_pending += 1;
+            self.state.fetcher.fetch(url);
+        }
+    }
+
+    /// Asks for everything `source` (the module at `base`) statically imports. Their own imports
+    /// follow as each arrives.
+    fn want_imports_of(&mut self, source: &str, base: &Url) {
+        for specifier in js::imports::static_imports(source) {
+            // What can't be resolved is the engine's to report, when it runs the import.
+            if let Ok(url) = self.state.import_map.resolve(&specifier, base) {
+                self.want_module(url);
+            }
+        }
     }
 
     /// Runs every script whose turn has come and whose text is here; then, once, the load events.
@@ -608,6 +710,11 @@ impl Scripting {
         }
         while let Some(front) = self.queue.front() {
             let text = match &front.src {
+                // A module runs once everything it imports, however deep, is here.
+                _ if front.module && self.module_pending > 0 => return,
+                Some(url) if front.module => {
+                    Some(self.state.modules.remove(url.as_str()).unwrap_or_else(|| Err("it was not fetched".into())))
+                }
                 Some(url) => match self.arrived.get(url).cloned() {
                     Some(result) => Some(result),
                     None => return, // still on its way; later scripts wait for it
@@ -645,15 +752,23 @@ impl Scripting {
             _ => {
                 self.ran += 1;
                 let text = doc.get_node(queued.node).map(|n| n.text_content()).unwrap_or_default();
-                (format!("{}#script{}", self.state.url, self.ran), text)
+                let mut name = self.state.url.clone();
+                name.set_fragment(Some(&format!("script{}", self.ran)));
+                (name.to_string(), text)
             }
         };
         if source.trim().is_empty() {
             return;
         }
         let external = queued.src.is_some();
-        self.glue(doc, &format!("__lineal.script({node})"));
-        match self.eval(doc, &name, &source) {
+        // (`document.currentScript` is null while a module runs.)
+        self.glue(
+            doc,
+            &if queued.module { "__lineal.script(null)".to_string() } else { format!("__lineal.script({node})") },
+        );
+        let outcome =
+            if queued.module { self.eval_module(doc, &name, &source) } else { self.eval(doc, &name, &source) };
+        match outcome {
             Ok(()) => {}
             Err(JsError::Thrown(message)) => {
                 // Like a browser: report it and carry on with the next script.
@@ -676,7 +791,15 @@ impl Scripting {
     pub fn on_event(&mut self, doc: &mut BaseDocument, event: ScriptEvent) {
         match event {
             ScriptEvent::Resource { url, result } => {
-                self.arrived.insert(url, result);
+                if self.module_wanted.contains(&url) && !self.state.modules.contains_key(url.as_str()) {
+                    self.module_pending = self.module_pending.saturating_sub(1);
+                    if let Ok(source) = &result {
+                        self.want_imports_of(&source.clone(), &url);
+                    }
+                    self.state.modules.insert(url.to_string(), result);
+                } else {
+                    self.arrived.insert(url, result);
+                }
             }
         }
         self.advance(doc);

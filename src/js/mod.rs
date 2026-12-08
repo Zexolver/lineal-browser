@@ -18,6 +18,8 @@
 use std::cell::{Cell, RefCell};
 
 pub mod conformance;
+pub mod imports;
+pub mod modules;
 #[cfg(feature = "js-quickjs")]
 mod quickjs;
 
@@ -54,6 +56,17 @@ impl Value {
 pub trait Host {
     /// Performs host call `op`. An `Err` is thrown in the script as an exception.
     fn call(&mut self, op: u32, args: &[Value]) -> Result<Value, String>;
+
+    /// Turns what an `import` names into a module's address (import map, relative paths).
+    fn resolve_module(&mut self, specifier: &str, _referrer: &str) -> Result<String, String> {
+        Err(format!("Cannot resolve the module '{specifier}' here"))
+    }
+
+    /// The source text of the module at `url`. Engines ask synchronously, so it should already
+    /// have been fetched.
+    fn load_module(&mut self, url: &str) -> Result<String, String> {
+        Err(format!("Cannot load the module {url} here"))
+    }
 }
 
 macro_rules! host_ops {
@@ -137,6 +150,28 @@ host_ops! {
     SET_CHECKED = 63,
     /// `(script element)`: a script added an external script to the page; fetch and run it.
     RUN_SCRIPT = 70,
+}
+
+/// For engine backends: what an `import` of `specifier` inside the module `referrer` refers to.
+pub fn host_resolve_module(specifier: &str, referrer: &str) -> Result<String, String> {
+    with_current_host(|host| host.resolve_module(specifier, referrer))
+        .unwrap_or_else(|| Err(format!("Cannot resolve the module '{specifier}' outside a page")))
+}
+
+/// For engine backends: the source of the module at `url`.
+pub fn host_load_module(url: &str) -> Result<String, String> {
+    with_current_host(|host| host.load_module(url))
+        .unwrap_or_else(|| Err(format!("Cannot load the module {url} outside a page")))
+}
+
+/// Runs `f` on the host of the script that is running, if there is one.
+fn with_current_host<R>(f: impl FnOnce(&mut dyn Host) -> R) -> Option<R> {
+    // Taken out while it runs, so a host call made from inside a host call cannot alias it.
+    let ptr = HOST.take()?;
+    // SAFETY: see `with_host`.
+    let result = f(unsafe { &mut *ptr });
+    HOST.set(Some(ptr));
+    Some(result)
 }
 
 /// The script every runtime starts with: the host-call table, then `dom.js`.
@@ -235,6 +270,13 @@ pub const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 pub trait Runtime {
     /// Runs a classic script, then every promise job it queued.
     fn eval(&mut self, name: &str, source: &str) -> Result<(), JsError>;
+
+    /// Runs an ES module whose address is `url`, with the modules it imports (asked of the
+    /// [`Host`]), then every promise job that queued. A module still waiting on a top-level
+    /// `await` when this returns is not an error.
+    fn eval_module(&mut self, _url: &str, _source: &str) -> Result<(), JsError> {
+        Err(JsError::Thrown("This JavaScript engine cannot load ES modules yet".into()))
+    }
 }
 
 /// A JavaScript engine Lineal can be built with.
@@ -242,6 +284,8 @@ pub trait Runtime {
 pub struct Engine {
     pub name: &'static str,
     pub create: fn() -> Result<Box<dyn Runtime>, String>,
+    /// Whether [`Runtime::eval_module`] works.
+    pub modules: bool,
 }
 
 /// The engine compiled into this package, if any.
@@ -316,15 +360,10 @@ pub fn host_call(op: u32, args: &[Value]) -> Result<Value, String> {
         console_push(level, args.get(1).and_then(Value::str).unwrap_or("").to_owned());
         return Ok(Value::Undefined);
     }
-    // Taken out while it runs, so a host call made from inside a host call cannot alias it.
-    let Some(ptr) = HOST.take() else {
+    with_current_host(|host| host.call(op, args)).unwrap_or_else(|| {
         thread_local!(static START: std::time::Instant = std::time::Instant::now());
-        return NoPage(START.with(|s| *s)).call(op, args);
-    };
-    // SAFETY: see `with_host`.
-    let result = unsafe { (*ptr).call(op, args) };
-    HOST.set(Some(ptr));
-    result
+        NoPage(START.with(|s| *s)).call(op, args)
+    })
 }
 
 fn console_push(level: &'static str, text: String) {

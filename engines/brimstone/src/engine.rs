@@ -21,7 +21,8 @@ use brimstone_core::runtime::{
 
 use lineal::js::{self, Engine, JsError, MEMORY_LIMIT, bootstrap, contain, host_call};
 
-pub const ENGINE: Engine = Engine { name: "brimstone", create: || Ok(Box::new(Runtime::new()?)) };
+// (No modules yet: Brimstone can only load them from files on disk.)
+pub const ENGINE: Engine = Engine { name: "brimstone", create: || Ok(Box::new(Runtime::new()?)), modules: false };
 
 static INIT: Once = Once::new();
 

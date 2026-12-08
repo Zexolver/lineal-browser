@@ -112,19 +112,56 @@ pub fn run_pages(engine: &Engine) -> Vec<String> {
         Ok(rt) => rt,
         Err(e) => return vec![format!("tokio: {e}")],
     };
+    let base = url::Url::parse("https://lineal.test/dir/page.html?x=1").expect("static URL");
     let pages: [(&str, &str, usize); 2] =
         [("dom", include_str!("tests/dom.html"), 100), ("scripts", include_str!("tests/scripts.html"), 3)];
     let mut failures = Vec::new();
     for (name, html, checks) in pages {
-        let found = runtime.block_on(run_page(engine, html, checks));
+        let found = runtime.block_on(run_page(engine, html, &base, checks));
         failures.extend(found.into_iter().map(|f| format!("{name}: {f}")));
     }
+    if engine.modules {
+        failures.extend(run_module_page(engine, &runtime).into_iter().map(|f| format!("modules: {f}")));
+    }
+    failures
+}
+
+/// The module checks need several files that import each other, so they live in a temporary
+/// folder and are loaded from there.
+fn run_module_page(engine: &Engine, runtime: &tokio::runtime::Runtime) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!("lineal-modules-{}-{}", std::process::id(), engine.name));
+    let files: [(&str, &str); 7] = [
+        ("main.js", include_str!("tests/modules/main.js")),
+        (
+            "lib/math.js",
+            "export const double = (n) => n * 2; export let counter = 0; export function bump() { counter++; }",
+        ),
+        ("lib/a.js", "import { b } from './b.js'; export const value = 'a>' + b;"),
+        ("lib/b.js", "import { c } from './c.js'; export const b = 'b>' + c;"),
+        ("lib/c.js", "import { double } from './math.js'; export const c = 'c' + double(1);"),
+        ("lib/cycle.js", "import { fromMain } from '../main.js'; export const readLater = () => fromMain;"),
+        (
+            "vendor/greeter-v2.js",
+            "export const name = 'world'; export default function greet(n) { return 'hello ' + n; }",
+        ),
+    ];
+    for (name, text) in files {
+        let path = dir.join(name);
+        let written =
+            std::fs::create_dir_all(path.parent().expect("has a parent")).and_then(|()| std::fs::write(&path, text));
+        if let Err(e) = written {
+            return vec![format!("{}: {e}", path.display())];
+        }
+    }
+    let Ok(base) = url::Url::from_file_path(dir.join("index.html")) else { return vec!["bad temp path".into()] };
+    let failures = runtime.block_on(run_page(engine, include_str!("tests/modules/index.html"), &base, 9));
+    let _ = std::fs::remove_dir_all(&dir);
     failures
 }
 
 /// Loads one test page, lets its scripts and timers finish, and collects what went wrong.
 /// The page logs `FAIL ...` lines and ends with `DONE n` (n = how many checks it made).
-async fn run_page(engine: &Engine, html: &str, min_checks: usize) -> Vec<String> {
+async fn run_page(engine: &Engine, html: &str, url: &url::Url, min_checks: usize) -> Vec<String> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let jar = match crate::profile::Profile::ephemeral().cookie_jar(crate::profile::DEFAULT_CONTAINER) {
         Ok(jar) => jar,
@@ -138,8 +175,7 @@ async fn run_page(engine: &Engine, html: &str, min_checks: usize) -> Vec<String>
     };
     let pages = crate::engine::Engine::new(http, tx).with_js(Some(*engine), true);
     take_console();
-    let url = url::Url::parse("https://lineal.test/dir/page.html?x=1").expect("static URL");
-    let mut page = pages.page(html, &url, 80, 24);
+    let mut page = pages.page(html, url, 80, 24);
     // External scripts arrive as messages, as in the browser.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while (pages.pending() > 0 || !page.scripts_idle()) && std::time::Instant::now() < deadline {

@@ -257,6 +257,11 @@ impl Page {
         self.script.as_mut().and_then(|s| s.take_navigation())
     }
 
+    /// Things about this page's scripts the user should be told once (taken, not kept).
+    pub fn take_script_notices(&mut self) -> Vec<String> {
+        self.script.as_mut().map(|s| std::mem::take(&mut s.notices)).unwrap_or_default()
+    }
+
     /// Uncaught errors from the page's scripts so far.
     pub fn script_errors(&self) -> &[String] {
         self.script.as_ref().map(|s| s.errors.as_slice()).unwrap_or(&[])
@@ -727,32 +732,47 @@ struct ScriptNet {
     page: u64,
 }
 
+/// Fetches the text of a script or module for a page, unless the filter says no.
+async fn script_text(net: Arc<Net>, url: Url) -> Result<String, String> {
+    let source = net.source.lock().unwrap().clone();
+    net.client.blocker.wait_ready().await;
+    if net.client.blocker.should_block(&url, source.as_ref(), "script") {
+        return Err("blocked by the ad and tracker filter".to_string());
+    }
+    let bytes = match url.scheme() {
+        "http" | "https" => fetch_resource(&net.client, &Request::get(url.clone())).await.map(|(_, b)| b),
+        "data" => data_url(url.as_str()),
+        "file" => match url.to_file_path() {
+            Ok(p) => tokio::fs::read(p).await.ok().map(Bytes::from),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    bytes.map(|b| String::from_utf8_lossy(&b).into_owned()).ok_or_else(|| "it could not be fetched".to_string())
+}
+
 impl crate::script::Fetcher for ScriptNet {
     fn fetch(&self, url: Url) {
         let (net, tx, page) = (self.net.clone(), self.tx.clone(), self.page);
         net.pending.fetch_add(1, Ordering::Relaxed);
         self.net.rt.spawn(async move {
-            let source = net.source.lock().unwrap().clone();
-            net.client.blocker.wait_ready().await;
-            let result = if net.client.blocker.should_block(&url, source.as_ref(), "script") {
-                Err("blocked by the ad and tracker filter".to_string())
-            } else {
-                let bytes = match url.scheme() {
-                    "http" | "https" => fetch_resource(&net.client, &Request::get(url.clone())).await.map(|(_, b)| b),
-                    "data" => data_url(url.as_str()),
-                    "file" => match url.to_file_path() {
-                        Ok(p) => tokio::fs::read(p).await.ok().map(Bytes::from),
-                        Err(_) => None,
-                    },
-                    _ => None,
-                };
-                bytes
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-                    .ok_or_else(|| "it could not be fetched".to_string())
-            };
+            let result = script_text(net.clone(), url.clone()).await;
             net.pending.fetch_sub(1, Ordering::Relaxed);
             let _ = tx.send(Msg::Script { page, event: crate::script::ScriptEvent::Resource { url, result } });
         });
+    }
+
+    fn fetch_now(&self, url: &Url) -> Option<Result<String, String>> {
+        // Waiting here only works if other threads keep the network moving meanwhile.
+        if self.net.rt.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return None;
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        let (net, url) = (self.net.clone(), url.clone());
+        self.net.rt.spawn(async move {
+            let _ = done.send(script_text(net, url).await);
+        });
+        Some(wait.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| Err("it took too long".into())))
     }
 }
 

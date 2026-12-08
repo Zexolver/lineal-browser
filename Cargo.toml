@@ -10,7 +10,7 @@ keywords = ["browser", "terminal", "tui", "web", "ratatui"]
 categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
-tokio = { version = "1.53", features = ["rt", "macros", "sync", "time", "fs", "io-util"] }
+tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false }
@@ -18,6 +18,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 url = "2.5"
 cookie_store = "0.22"
+# Import maps (and later, anything else pages hand us as JSON). Already built for cookie_store.
+serde_json = "1"
 httpdate = "1"
 # Brave's ad blocker. Without `single-thread` the engine is Send + Sync, which our async fetches need.
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
@@ -43,7 +45,7 @@ icu_provider = { version = "2", default-features = false, features = ["logging"]
 
 # JavaScript: QuickJS, built from its C source into the binary (nothing to install to run it).
 # The Brimstone engine has a build of its own in `engines/brimstone`.
-rquickjs = { version = "0.15", optional = true }
+rquickjs = { version = "0.15", optional = true, features = ["loader"] }
 
 [features]
 default = []

@@ -313,7 +313,7 @@ impl App {
         self.page = Some(page);
         self.hover = None;
         self.dirty = true;
-        self.follow_script_navigation();
+        self.after_scripts();
     }
 
     /// How long until the page's scripts want to run again (their timers).
@@ -336,6 +336,9 @@ impl App {
         let retitled = !title.is_empty() && title != self.title;
         if retitled {
             self.title = title;
+        }
+        if let Some(notice) = self.page.as_mut().and_then(|p| p.take_script_notices().into_iter().next()) {
+            self.message(notice);
         }
         self.follow_script_navigation();
         retitled

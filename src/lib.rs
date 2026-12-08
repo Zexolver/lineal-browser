@@ -212,7 +212,9 @@ pub fn run_cli(engine: Option<js::Engine>) -> ExitCode {
 
     let container = args.container.clone().unwrap_or_else(|| profile::DEFAULT_CONTAINER.into());
 
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    // Two helper threads do the network's work, so the main thread (the interface, layout and
+    // scripts) can wait on a fetch when a script needs one right now.
+    let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("lineal: {e}");
@@ -436,6 +438,9 @@ async fn dump(
     for error in page.script_errors().iter().filter(|e| e.starts_with("internal") || e.starts_with("JavaScript engine"))
     {
         eprintln!("lineal: {error}");
+    }
+    for notice in page.take_script_notices() {
+        eprintln!("lineal: {notice}");
     }
     if blocker.blocked() > 0 {
         eprintln!("lineal: blocked {} ad/tracker request(s)", blocker.blocked());

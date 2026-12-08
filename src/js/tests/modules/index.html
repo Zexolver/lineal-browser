@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><title>module checks</title></head>
+<body>
+<script>
+"use strict";
+window.checks = 0;
+window.eq = (name, got, want) => {
+  checks++;
+  const g = JSON.stringify(got), w = JSON.stringify(want);
+  if (g !== w) console.log("FAIL " + name + ": got " + g + ", wanted " + w);
+};
+window.order = [];
+</script>
+<script type="importmap">{ "imports": { "greeter": "./vendor/greeter-v2.js", "utils/": "./lib/" } }</script>
+<script type="module" src="main.js"></script>
+<script type="module">
+  import { double, counter } from "utils/math.js";
+  order.push("inline module");
+  eq("prefix mapping + shared instance (main.js already bumped it)", [double(21), counter], [42, 1]);
+  eq("currentScript in a module", document.currentScript, null);
+  eq("import.meta.url of an inline module is the page", import.meta.url.split("#")[0], location.href.split("#")[0]);
+</script>
+<script nomodule>order.push("NOMODULE");</script>
+<script>order.push("classic");</script>
+<script type="module">
+  // Runs last: everything above has settled except what waits on timers.
+  setTimeout(() => {
+    eq("order", order, ["classic", "main.js", "inline module", "main.js after await"]);
+    console.log("DONE " + checks);
+  }, 200);
+</script>
+</body></html>

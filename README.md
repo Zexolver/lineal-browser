@@ -38,8 +38,10 @@ Pure Rust apart from `ring`'s crypto.
 Two JavaScript engines are wired in behind one small interface, each as a build of its own, so they
 can be compared as support grows. What pages see (`document`, elements, events, timers, URLs...) is
 written once, in JavaScript (`src/js/dom.js`), over a handful of calls into Rust, so both engines
-behave the same. So far: inline classic scripts, the DOM, events, custom elements, mutation observers
-and timers. Still to come: external scripts, modules, `fetch`, storage and WebSocket.
+behave the same. So far: classic scripts (inline and external), the DOM, events, custom elements,
+mutation observers, timers, and on QuickJS ES modules with import maps and dynamic `import()`.
+Still to come: `fetch`, storage and WebSocket. (Brimstone can only load modules from disk, so its
+build runs `nomodule` fallbacks and skips module scripts for now.)
 
 | Build | Engine | How to build |
 |---|---|---|
