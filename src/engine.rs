@@ -245,6 +245,13 @@ impl Page {
         }
     }
 
+    /// Runs `code` in the page, as a script of its own would run (a debugging aid).
+    pub fn run_script(&mut self, code: &str) {
+        if let Some(script) = &mut self.script {
+            script.run_code(&mut self.doc, code);
+        }
+    }
+
     /// For `--dump`, while waiting on the network: `ms` of page time passes.
     pub fn pass_script_time(&mut self, ms: f64) {
         if let Some(script) = &mut self.script {

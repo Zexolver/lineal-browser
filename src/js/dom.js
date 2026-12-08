@@ -52,7 +52,10 @@
   // ---- errors that must not escape into Rust ------------------------------------------------
   const report = (error) => {
     try {
-      const text = error instanceof Error ? (error.name || "Error") + ": " + error.message : show(error, 0);
+      let text = error instanceof Error ? (error.name || "Error") + ": " + error.message : show(error, 0);
+      // Where it happened: the first frame of the stack that names a place.
+      const frame = error instanceof Error && typeof error.stack === "string" ? /\bat [^\n]*?\(?([^\s()]+:\d+:\d+)\)?/.exec(error.stack) : null;
+      if (frame) text += " (" + frame[1].replace(/^.*\//, "") + ")";
       let handled = false;
       if (typeof global.onerror === "function") handled = global.onerror(text, "", 0, 0, error) === true;
       if (!handled) host(OP.CONSOLE, "error", "Uncaught " + text);
@@ -752,8 +755,16 @@
     setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; }
     getAnimations() { return []; }
     animate() { return { cancel() {}, finish() {}, play() {}, pause() {}, finished: Promise.resolve(), addEventListener() {}, removeEventListener() {} }; }
-    attachShadow() { throw new DOMException("Shadow DOM is not supported", "NotSupportedError"); }
-    get shadowRoot() { return null; }
+    // A shadow tree is kept (components build and query it) but not drawn: the element's own
+    // children stay what shows, which is the fallback content components are written to have.
+    attachShadow(init) {
+      if (this._shadow) throw new DOMException("This element already has a shadow root", "NotSupportedError");
+      const root = new ShadowRoot();
+      root.host = this; root.mode = (init && init.mode) || "open"; root.delegatesFocus = !!(init && init.delegatesFocus);
+      this._shadow = root;
+      return root;
+    }
+    get shadowRoot() { return this._shadow && this._shadow.mode === "open" ? this._shadow : null; }
     get assignedSlot() { return null; }
     toString() { return "[object " + this.constructor.name + "]"; }
   }
@@ -1047,13 +1058,34 @@
     }
   }
 
+  class ShadowRoot extends DocumentFragment {
+    constructor() { super(); this.adoptedStyleSheets = []; this.host = null; this.mode = "open"; }
+    get innerHTML() { return this._holder.innerHTML; }
+    set innerHTML(html) { this._holder.innerHTML = html; }
+    get activeElement() { return null; }
+    get styleSheets() { return []; }
+    get parentNode() { return null; }
+    getRootNode(options) { return options && options.composed && this.host ? this.host.getRootNode(options) : this; }
+    elementFromPoint() { return null; }
+    getSelection() { return global.getSelection(); }
+  }
+  class CSSStyleSheet {
+    constructor() { this.cssRules = []; this.rules = this.cssRules; this.disabled = false; this.media = { mediaText: "" }; }
+    replace(text) { this.replaceSync(text); return Promise.resolve(this); }
+    replaceSync(text) { this._text = String(text); }
+    insertRule(rule, index) { this.cssRules.splice(index === undefined ? 0 : index, 0, { cssText: String(rule) }); return index || 0; }
+    deleteRule(index) { this.cssRules.splice(index, 1); }
+  }
+
   // ---- custom elements ----------------------------------------------------------------------
   const registry = new Map(), registryNames = new Map(), waiting = new Map(), constructing = [];
   const upgrade = (el, cls) => {
     if (el._custom) return;
     el._custom = true;
     constructing.push(el);
-    try { new cls(); } catch (e) { report(e); } finally { constructing.pop(); }
+    // A constructor that throws leaves a plain element: its callbacks must not run on an
+    // object that was never set up.
+    try { new cls(); } catch (e) { el._custom = false; el._failed = true; Object.setPrototypeOf(el, HTMLElement.prototype); report(e); return; } finally { constructing.pop(); }
     const watched = cls.observedAttributes;
     if (watched && typeof el.attributeChangedCallback === "function") {
       for (const name of watched) { const v = el.getAttribute(name); if (v !== null) guarded(el.attributeChangedCallback, el, [name, null, v, null]); }
@@ -1062,7 +1094,7 @@
   const upgradeTree = (node) => {
     if (!registry.size || node.nodeType !== 1) return;
     const visit = (el) => {
-      if (!el._custom && el._name.includes("-")) { const cls = registry.get(el._name); if (cls) upgrade(el, cls); }
+      if (!el._custom && !el._failed && el._name.includes("-")) { const cls = registry.get(el._name); if (cls) upgrade(el, cls); }
       for (const c of el.children) visit(c);
     };
     visit(node);
@@ -1076,7 +1108,7 @@
     define(name, cls) {
       if (registry.has(name)) throw new DOMException("'" + name + "' has already been defined", "NotSupportedError");
       registry.set(name, cls); registryNames.set(cls, name);
-      for (const el of document.querySelectorAll(name)) { upgrade(el, cls); if (typeof el.connectedCallback === "function") guarded(el.connectedCallback, el, []); }
+      for (const el of document.querySelectorAll(name)) { upgrade(el, cls); if (el._custom && typeof el.connectedCallback === "function") guarded(el.connectedCallback, el, []); }
       const w = waiting.get(name);
       if (w) { waiting.delete(name); w.resolve(cls); }
     },
@@ -1202,6 +1234,8 @@
     get scrollingElement() { return this.documentElement; }
     get fullscreenElement() { return null; }
     get styleSheets() { return []; }
+    get adoptedStyleSheets() { return this._adopted || (this._adopted = []); }
+    set adoptedStyleSheets(v) { this._adopted = Array.from(v); }
     get forms() { return this.querySelectorAll("form"); }
     get images() { return this.querySelectorAll("img"); }
     get links() { return this.querySelectorAll("a[href],area[href]"); }
@@ -1465,6 +1499,32 @@
     seen.set(v, out);
     for (const k of Object.keys(v)) out[k] = clone(v[k], seen);
     return out;
+  };
+  const hex = (n, width) => n.toString(16).padStart(width, "0");
+  const unsupported = (what) => () => Promise.reject(new DOMException(what + " is not supported", "NotSupportedError"));
+  const crypto = {
+    getRandomValues(array) {
+      if (!ArrayBuffer.isView(array) || array instanceof Float32Array || array instanceof Float64Array) throw new TypeError("getRandomValues needs an integer typed array");
+      if (array.byteLength > 65536) throw new DOMException("At most 65536 bytes at a time", "QuotaExceededError");
+      new Uint8Array(array.buffer, array.byteOffset, array.byteLength).set(binaryToBytes(host(OP.RANDOM, array.byteLength)));
+      return array;
+    },
+    randomUUID() {
+      const b = binaryToBytes(host(OP.RANDOM, 16));
+      b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+      const h = Array.from(b, (x) => hex(x, 2)).join("");
+      return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
+    },
+    subtle: {
+      digest(algorithm, data) {
+        try { return Promise.resolve(binaryToBytes(host(OP.DIGEST, typeof algorithm === "string" ? algorithm : algorithm.name, bytesToBinary(toBytes(data)))).buffer); }
+        catch (e) { return Promise.reject(new DOMException(e.message, "NotSupportedError")); }
+      },
+      importKey: unsupported("crypto.subtle.importKey"), generateKey: unsupported("crypto.subtle.generateKey"), exportKey: unsupported("crypto.subtle.exportKey"),
+      encrypt: unsupported("crypto.subtle.encrypt"), decrypt: unsupported("crypto.subtle.decrypt"), sign: unsupported("crypto.subtle.sign"),
+      verify: unsupported("crypto.subtle.verify"), deriveKey: unsupported("crypto.subtle.deriveKey"), deriveBits: unsupported("crypto.subtle.deriveBits"),
+      wrapKey: unsupported("crypto.subtle.wrapKey"), unwrapKey: unsupported("crypto.subtle.unwrapKey"),
+    },
   };
   class MessagePort extends EventTarget {
     constructor() { super(); this._other = null; this.onmessage = null; }
@@ -1744,6 +1804,7 @@
     const head = Array.from(request.headers._map, ([k, v]) => k + ": " + v.replace(/[\r\n]/g, " ")).join("\n");
     const body = request._bytes ? bytesToBinary(request._bytes) : null;
     const id = host(OP.FETCH_START, request.method, request.url, head, body, true, request.credentials, request.mode);
+    host(OP.CONSOLE, "debug", "fetch " + request.method + " " + request.url);
     const stop = () => { if (fetching.delete(id)) { host(OP.FETCH_ABORT, id); reject(signal.reason); } };
     signal.addEventListener("abort", stop, { once: true });
     fetching.set(id, { resolve, reject, request, stop });
@@ -1754,6 +1815,7 @@
     fetching.delete(id);
     waiting.request.signal.removeEventListener("abort", waiting.stop);
     const head = host(OP.FETCH_HEAD, id).split("\n");
+    host(OP.CONSOLE, "debug", "fetch answered: " + (head[0] === "ok" ? head[1] : "failed, " + head.slice(1).join(" ")) + " " + waiting.request.url);
     if (head[0] !== "ok") { host(OP.FETCH_ABORT, id); waiting.reject(new TypeError("Failed to fetch: " + head.slice(1).join(" "))); return; }
     const response = new Response(null, { status: Number(head[1]), statusText: head[2] });
     response.url = head[3];
@@ -1866,6 +1928,7 @@
     Node, CharacterData, Text, Comment, Element, HTMLElement, SVGElement, HTMLUnknownElement, DocumentFragment, Document, HTMLDocument: Document,
     NodeList, HTMLCollection, DOMTokenList, Attr, URL, URLSearchParams, TextEncoder, TextDecoder, MessageChannel, MessagePort,
     fetch, Headers, Request, Response, XMLHttpRequest, XMLHttpRequestUpload, FormData, Blob, File, FileReader, ReadableStream,
+    crypto, ShadowRoot, CSSStyleSheet,
     Window: function Window() { throw new TypeError("Illegal constructor"); },
     NodeFilter: { SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
   }, exported));

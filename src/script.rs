@@ -900,6 +900,13 @@ impl Scripting {
         self.glue(doc, &format!("__lineal.script(null){done}"));
     }
 
+    /// Runs `code` in the page; what it throws is reported like any script error.
+    pub fn run_code(&mut self, doc: &mut BaseDocument, code: &str) {
+        if let Err(JsError::Thrown(message)) = self.eval(doc, "lineal:--js", code) {
+            self.glue(doc, &format!("__lineal.report({})", json_string(&message)));
+        }
+    }
+
     /// Something the scripts were waiting for arrived.
     pub fn on_event(&mut self, doc: &mut BaseDocument, event: ScriptEvent) {
         match event {

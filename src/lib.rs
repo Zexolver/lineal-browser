@@ -46,6 +46,7 @@ Options:
       --private      keep nothing on disk (no profile)
       --no-blocking  don't block ads and trackers
       --console      with --dump: also print everything the page's scripts log
+      --js CODE      with --dump: run CODE in the page once it has loaded (for debugging pages)
       --update-filters  download the ad-blocking filter lists now, then exit
   -h, --help         show this help
   -V, --version      show the version
@@ -74,6 +75,7 @@ struct Args {
     blocking: bool,
     update_filters: bool,
     console: bool,
+    js: Option<String>,
 }
 
 fn parse_args(engine: Option<&js::Engine>) -> Result<Args, String> {
@@ -87,6 +89,7 @@ fn parse_args(engine: Option<&js::Engine>) -> Result<Args, String> {
         blocking: true,
         update_filters: false,
         console: false,
+        js: None,
     };
     let mut words = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -120,6 +123,7 @@ fn parse_args(engine: Option<&js::Engine>) -> Result<Args, String> {
             "-p" | "--profile" => args.profile = Some(it.next().ok_or("--profile needs a name")?),
             "-c" | "--container" => args.container = Some(it.next().ok_or("--container needs a name")?),
             "--console" => args.console = true,
+            "--js" => args.js = Some(it.next().ok_or("--js needs some code")?),
             "--no-blocking" => args.blocking = false,
             "--update-filters" => args.update_filters = true,
             "--private" => args.private = true,
@@ -418,23 +422,45 @@ async fn dump(
     let engine = engine::Engine::new(client, tx).with_js(js, true);
     let html = if doc.is_html() { doc.text.clone() } else { pages::plain_text(&doc.text) };
     let mut page = engine.page(&html, &doc.url, cols, 50);
-    // Give stylesheets and scripts a few seconds to arrive (and scripts to ask for more). Page
-    // time passes at the real pace meanwhile, so timers and requests interleave as they would.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // Let the page settle: wait for what it asks of the network, let its timers run, and go
+    // round again if those timers asked for more (an app fetching its next piece). Page time
+    // passes at the real pace while the network is busy, so timers and requests interleave as
+    // they would live; once it is quiet, two more (virtual) seconds are allowed to pass.
+    let deadline = Instant::now() + Duration::from_secs(25);
     let mut last = Instant::now();
-    while (engine.pending() > 0 || !page.scripts_idle()) && Instant::now() < deadline {
-        let next = tokio::time::timeout(Duration::from_millis(20), rx.recv()).await;
-        if let Ok(Some(app::Msg::Script { page: id, event })) = next
-            && id == page.id()
-        {
-            page.script_event(event);
+    let mut quiet_ms = 0.0;
+    while Instant::now() < deadline {
+        if engine.pending() > 0 || !page.scripts_idle() {
+            let next = tokio::time::timeout(Duration::from_millis(20), rx.recv()).await;
+            if let Ok(Some(app::Msg::Script { page: id, event })) = next
+                && id == page.id()
+            {
+                page.script_event(event);
+            }
+            page.pass_script_time(last.elapsed().as_secs_f64() * 1000.0);
+            last = Instant::now();
+            quiet_ms = 0.0;
+            continue;
         }
-        page.pass_script_time(last.elapsed().as_secs_f64() * 1000.0);
+        // Answers that arrived while nothing seemed pending.
+        while let Ok(msg) = rx.try_recv() {
+            if let app::Msg::Script { page: id, event } = msg
+                && id == page.id()
+            {
+                page.script_event(event);
+            }
+        }
+        if quiet_ms >= 2000.0 {
+            break;
+        }
+        page.pass_script_time(100.0);
+        quiet_ms += 100.0;
         last = Instant::now();
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // Let the page's timers run for a couple of (virtual) seconds, then show what scripts said.
-    page.settle_scripts(2000.0);
+    if let Some(code) = &args.js {
+        page.run_script(code);
+    }
     for line in js::take_console() {
         if console || matches!(line.level, "error" | "warn") {
             eprintln!("lineal: [{}] {}", line.level, line.text);

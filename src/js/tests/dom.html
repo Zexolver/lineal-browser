@@ -284,6 +284,52 @@ section("custom elements", () => {
   window.__late = () => later;
 });
 
+section("shadow roots", () => {
+  const hostEl = document.createElement("div");
+  hostEl.innerHTML = "<span>light</span>";
+  const root = hostEl.attachShadow({ mode: "open" });
+  root.innerHTML = '<p id="in">shadow <slot></slot></p>';
+  eq("shadow root", [root instanceof ShadowRoot, root.nodeType, root.host === hostEl, hostEl.shadowRoot === root, root.mode, root.querySelector("#in").localName, root.getElementById("in") !== null], [true, 11, true, true, "open", "p", true]);
+  eq("the light tree is untouched", [hostEl.childNodes.length, hostEl.textContent, hostEl.querySelector("#in")], [1, "light", null]);
+  eq("shadow content", [root.childNodes.length, root.innerHTML.startsWith("<p"), root.firstChild.getRootNode() === root], [1, true, true]);
+  let twice = ""; try { hostEl.attachShadow({ mode: "open" }); } catch (e) { twice = e.name; }
+  eq("one shadow root per element", twice, "NotSupportedError");
+  const closed = document.createElement("div"); const hidden = closed.attachShadow({ mode: "closed" });
+  eq("closed mode", [closed.shadowRoot, hidden.mode], [null, "closed"]);
+  const sheet = new CSSStyleSheet(); sheet.replaceSync("p { color: red }"); root.adoptedStyleSheets = [sheet];
+  eq("constructable stylesheets", [root.adoptedStyleSheets.length, Array.isArray(document.adoptedStyleSheets)], [1, true]);
+  // A component whose constructor uses a shadow root and private fields, as real ones do.
+  class WithShadow extends HTMLElement {
+    #count = 5;
+    constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<b>x</b>"; }
+    connectedCallback() { this.dataset.count = String(this.#count); }
+  }
+  customElements.define("with-shadow", WithShadow);
+  const made = document.createElement("with-shadow");
+  document.body.appendChild(made);
+  eq("component with shadow root and private fields", [made.dataset.count, made.shadowRoot.firstChild.localName], ["5", "b"]);
+  made.remove();
+  // A constructor that throws must not leave a half-made component whose callbacks then run.
+  let ran = 0;
+  const prev = window.onerror; window.onerror = () => true;
+  class Broken extends HTMLElement { #x = 1; constructor() { super(); throw new Error("broken constructor"); } connectedCallback() { ran += this.#x; } }
+  customElements.define("is-broken", Broken);
+  const broken = document.createElement("is-broken");
+  document.body.appendChild(broken); broken.remove();
+  window.onerror = prev;
+  eq("a failed constructor leaves a plain element", [ran, broken instanceof Broken, broken instanceof HTMLElement], [0, false, true]);
+});
+
+section("crypto", () => {
+  const a = crypto.getRandomValues(new Uint8Array(32)), b = crypto.getRandomValues(new Uint8Array(32));
+  eq("getRandomValues", [a.length, a.some((x) => x !== 0), a.join() !== b.join(), crypto.getRandomValues(new Uint32Array(2)).length], [32, true, true, 2]);
+  const id = crypto.randomUUID();
+  eq("randomUUID", [/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id), id !== crypto.randomUUID()], [true, true]);
+  crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc")).then((buf) => {
+    window.__sha = Array.from(new Uint8Array(buf), (x) => x.toString(16).padStart(2, "0")).join("");
+  });
+});
+
 // Things that finish later: checked from the load event and from timers.
 const mutations = [];
 const observer = new MutationObserver((records) => { for (const r of records) mutations.push(r.type + (r.attributeName ? ":" + r.attributeName + "=" + r.oldValue : "") + (r.addedNodes.length ? "+" + r.addedNodes.length : "") + (r.removedNodes.length ? "-" + r.removedNodes.length : "")); });
@@ -314,6 +360,7 @@ setTimeout(() => {
   eq("MutationObserver records", mutations, ["attributes:a=null", "attributes:a=1", "childList+1", "childList+1", "characterData", "childList-1"]);
   eq("order of async work", timeline, ["micro", "dcl:interactive", "load:complete", "t0", "port:9", "args:xy", "t20", "i1", "raf:number", "i2"]);
   eq("whenDefined", window.__late(), "defined");
+  eq("SHA-256 of 'abc'", window.__sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   console.log("DONE " + count);
 }, 200);
 </script>

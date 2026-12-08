@@ -163,6 +163,10 @@ host_ops! {
     /// `document.cookie`, read and written.
     COOKIE_GET = 76,
     COOKIE_SET = 77,
+    /// `(n) -> n random bytes`, one character per byte.
+    RANDOM = 11,
+    /// `(algorithm, bytes) -> digest bytes`: SHA-1, SHA-256, SHA-384 or SHA-512.
+    DIGEST = 12,
 }
 
 /// For engine backends: what an `import` of `specifier` inside the module `referrer` refers to.
@@ -372,6 +376,30 @@ pub fn host_call(op: u32, args: &[Value]) -> Result<Value, String> {
         };
         console_push(level, args.get(1).and_then(Value::str).unwrap_or("").to_owned());
         return Ok(Value::Undefined);
+    }
+    // The same for every page and for none: no need to ask the host.
+    match op {
+        op::RANDOM => {
+            use ring::rand::SecureRandom;
+            let n = args.first().and_then(Value::num).unwrap_or(0.0).clamp(0.0, 65536.0) as usize;
+            let mut bytes = vec![0u8; n];
+            ring::rand::SystemRandom::new().fill(&mut bytes).map_err(|_| "no randomness available".to_string())?;
+            return Ok(Value::Str(bytes.iter().map(|b| *b as char).collect()));
+        }
+        op::DIGEST => {
+            let algorithm = match args.first().and_then(Value::str).unwrap_or("").to_ascii_uppercase().as_str() {
+                "SHA-1" => &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                "SHA-256" => &ring::digest::SHA256,
+                "SHA-384" => &ring::digest::SHA384,
+                "SHA-512" => &ring::digest::SHA512,
+                other => return Err(format!("Unrecognized digest algorithm '{other}'")),
+            };
+            let data: Vec<u8> =
+                args.get(1).and_then(Value::str).unwrap_or("").chars().map(|c| c as u32 as u8).collect();
+            let digest = ring::digest::digest(algorithm, &data);
+            return Ok(Value::Str(digest.as_ref().iter().map(|b| *b as char).collect()));
+        }
+        _ => {}
     }
     with_current_host(|host| host.call(op, args)).unwrap_or_else(|| {
         thread_local!(static START: std::time::Instant = std::time::Instant::now());
