@@ -187,7 +187,12 @@ impl Engine {
         doc.resolve(0.0);
         let id = self.next_page.fetch_add(1, Ordering::Relaxed);
         let script = self.js.as_ref().and_then(|js| {
-            let fetcher = ScriptNet { net: self.net.clone(), tx: self.tx.clone(), page: id };
+            let fetcher = ScriptNet {
+                net: self.net.clone(),
+                tx: self.tx.clone(),
+                page: id,
+                requests: Mutex::new(HashMap::new()),
+            };
             Scripting::start(js, &mut doc, url, self.virtual_clock, Box::new(fetcher))
         });
         let mut page = Page { id, doc, painter: Painter::default(), map: RowMap::default(), cols, rows, script };
@@ -237,6 +242,13 @@ impl Page {
     pub fn tick_scripts(&mut self) {
         if let Some(script) = &mut self.script {
             script.tick(&mut self.doc);
+        }
+    }
+
+    /// For `--dump`, while waiting on the network: `ms` of page time passes.
+    pub fn pass_script_time(&mut self, ms: f64) {
+        if let Some(script) = &mut self.script {
+            script.pass_time(&mut self.doc, ms);
         }
     }
 
@@ -730,6 +742,8 @@ struct ScriptNet {
     net: Arc<Net>,
     tx: UnboundedSender<Msg>,
     page: u64,
+    /// Requests in flight, so they can be given up on.
+    requests: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
 }
 
 /// Fetches the text of a script or module for a page, unless the filter says no.
@@ -760,6 +774,41 @@ impl crate::script::Fetcher for ScriptNet {
             net.pending.fetch_sub(1, Ordering::Relaxed);
             let _ = tx.send(Msg::Script { page, event: crate::script::ScriptEvent::Resource { url, result } });
         });
+    }
+
+    fn request(&self, id: u64, page: &Url, request: crate::script::FetchRequest) {
+        let (net, tx, number, page) = (self.net.clone(), self.tx.clone(), self.page, page.clone());
+        net.pending.fetch_add(1, Ordering::Relaxed);
+        let task = self.net.rt.spawn(async move {
+            // Counted down even if the request is aborted half way.
+            struct Done(Arc<AtomicUsize>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let _done = Done(net.pending.clone());
+            net.client.blocker.wait_ready().await;
+            let result = crate::fetch::perform(&net.client, &page, request).await;
+            let _ = tx.send(Msg::Script { page: number, event: crate::script::ScriptEvent::Fetched { id, result } });
+        });
+        let mut requests = self.requests.lock().unwrap();
+        requests.retain(|_, task| !task.is_finished());
+        requests.insert(id, task.abort_handle());
+    }
+
+    fn abort(&self, id: u64) {
+        if let Some(task) = self.requests.lock().unwrap().remove(&id) {
+            task.abort();
+        }
+    }
+
+    fn cookies(&self, url: &Url) -> String {
+        self.net.client.jar.script_cookies(url)
+    }
+
+    fn set_cookie(&self, url: &Url, text: &str) {
+        self.net.client.jar.set_from_script(url, text);
     }
 
     fn fetch_now(&self, url: &Url) -> Option<Result<String, String>> {
@@ -827,7 +876,7 @@ async fn fetch_resource(http: &crate::net::Http, req: &Request) -> Option<(Url, 
 }
 
 /// Decodes a `data:` URL.
-fn data_url(url: &str) -> Option<Bytes> {
+pub(crate) fn data_url(url: &str) -> Option<Bytes> {
     let rest = url.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
     if meta.ends_with(";base64") {

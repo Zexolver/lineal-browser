@@ -8,6 +8,7 @@ mod blocker;
 mod cache;
 mod editor;
 mod engine;
+mod fetch;
 mod idfont;
 pub mod js;
 mod net;
@@ -417,15 +418,19 @@ async fn dump(
     let engine = engine::Engine::new(client, tx).with_js(js, true);
     let html = if doc.is_html() { doc.text.clone() } else { pages::plain_text(&doc.text) };
     let mut page = engine.page(&html, &doc.url, cols, 50);
-    // Give stylesheets and scripts a few seconds to arrive (and scripts to ask for more).
+    // Give stylesheets and scripts a few seconds to arrive (and scripts to ask for more). Page
+    // time passes at the real pace meanwhile, so timers and requests interleave as they would.
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last = Instant::now();
     while (engine.pending() > 0 || !page.scripts_idle()) && Instant::now() < deadline {
-        if let Ok(Some(app::Msg::Script { page: id, event })) =
-            tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+        let next = tokio::time::timeout(Duration::from_millis(20), rx.recv()).await;
+        if let Ok(Some(app::Msg::Script { page: id, event })) = next
             && id == page.id()
         {
             page.script_event(event);
         }
+        page.pass_script_time(last.elapsed().as_secs_f64() * 1000.0);
+        last = Instant::now();
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     // Let the page's timers run for a couple of (virtual) seconds, then show what scripts said.

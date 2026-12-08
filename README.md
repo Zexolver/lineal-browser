@@ -39,9 +39,10 @@ Two JavaScript engines are wired in behind one small interface, each as a build 
 can be compared as support grows. What pages see (`document`, elements, events, timers, URLs...) is
 written once, in JavaScript (`src/js/dom.js`), over a handful of calls into Rust, so both engines
 behave the same. So far: classic scripts (inline and external), the DOM, events, custom elements,
-mutation observers, timers, and on QuickJS ES modules with import maps and dynamic `import()`.
-Still to come: `fetch`, storage and WebSocket. (Brimstone can only load modules from disk, so its
-build runs `nomodule` fallbacks and skips module scripts for now.)
+mutation observers, timers, `fetch`/`XMLHttpRequest` with the same-origin and CORS rules, cookies,
+and on QuickJS ES modules with import maps and dynamic `import()`. Still to come: persistent
+storage, WebSocket, and delivering the user's clicks and typing to scripts. (Brimstone can only
+load modules from disk, so its build runs `nomodule` fallbacks and skips module scripts for now.)
 
 | Build | Engine | How to build |
 |---|---|---|

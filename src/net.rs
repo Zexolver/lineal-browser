@@ -44,6 +44,9 @@ impl Request {
 #[derive(Clone)]
 pub struct Http {
     pub client: reqwest::Client,
+    /// The same, but without the cookie jar: for requests that must not identify the user.
+    pub anonymous: reqwest::Client,
+    pub jar: Arc<Jar>,
     pub cache: Arc<HttpCache>,
     pub blocker: Arc<Blocker>,
 }
@@ -77,15 +80,22 @@ pub fn client(jar: Arc<Jar>, cache: Arc<HttpCache>, blocker: Arc<Blocker>) -> re
     headers.insert(ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"));
     headers
         .insert(ACCEPT_LANGUAGE, HeaderValue::from_str(&accept_language()).unwrap_or(HeaderValue::from_static("en")));
-    let client = reqwest::Client::builder()
+    let anonymous = reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .default_headers(headers)
-        .cookie_provider(jar)
+        .default_headers(headers.clone())
         .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .build()?;
-    Ok(Http { client, cache, blocker })
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(headers)
+        .cookie_provider(jar.clone())
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .build()?;
+    Ok(Http { client, anonymous, jar, cache, blocker })
 }
 
 /// A bare client for Lineal's own downloads (filter lists): no cookies, no cache, no blocking.

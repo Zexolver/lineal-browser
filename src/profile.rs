@@ -137,6 +137,33 @@ impl Jar {
         result
     }
 
+    /// `document.cookie` as a script at `url` reads it: `HttpOnly` cookies stay invisible.
+    pub fn script_cookies(&self, url: &Url) -> String {
+        let store = self.store.read().unwrap();
+        let visible: Vec<String> = store
+            .matches(url)
+            .into_iter()
+            .filter(|c| !c.http_only().unwrap_or(false))
+            .map(|c| format!("{}={}", c.name(), c.value()))
+            .collect();
+        visible.join("; ")
+    }
+
+    /// `document.cookie = text` from a script at `url`. A script cannot create (or overwrite) an
+    /// `HttpOnly` cookie.
+    pub fn set_from_script(&self, url: &Url, text: &str) {
+        let Ok(cookie) = RawCookie::parse(text.to_owned()) else { return };
+        if cookie.http_only().unwrap_or(false) {
+            return;
+        }
+        let mut store = self.store.write().unwrap();
+        let hidden =
+            store.matches(url).into_iter().any(|c| c.name() == cookie.name() && c.http_only().unwrap_or(false));
+        if !hidden && store.insert_raw(&cookie, url).is_ok() {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
     #[cfg(test)]
     fn count(&self) -> usize {
         self.store.read().unwrap().iter_unexpired().count()
@@ -274,6 +301,25 @@ mod tests {
         assert_eq!(get(&other.cookie_jar("work").unwrap(), "https://example.org/"), None);
         assert!(profile.cookie_jar("../x").is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scripts_never_see_or_replace_http_only_cookies() {
+        let jar = Profile::ephemeral().cookie_jar(DEFAULT_CONTAINER).unwrap();
+        let url = Url::parse("https://example.org/app/").unwrap();
+        set(&jar, "https://example.org/", "session=secret; HttpOnly; Path=/");
+        set(&jar, "https://example.org/", "theme=dark; Path=/");
+        assert_eq!(jar.script_cookies(&url), "theme=dark");
+        jar.set_from_script(&url, "lang=en; Path=/");
+        jar.set_from_script(&url, "session=stolen; Path=/");
+        jar.set_from_script(&url, "sneaky=1; HttpOnly");
+        let mut seen: Vec<String> = jar.script_cookies(&url).split("; ").map(str::to_owned).collect();
+        seen.sort();
+        assert_eq!(seen, ["lang=en", "theme=dark"]);
+        // The server still gets its own cookie, untouched.
+        assert!(get(&jar, "https://example.org/app/").unwrap().contains("session=secret"));
+        // And another site sees none of it.
+        assert_eq!(jar.script_cookies(&Url::parse("https://other.test/").unwrap()), "");
     }
 
     #[test]

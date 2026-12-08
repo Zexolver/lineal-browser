@@ -150,6 +150,19 @@ host_ops! {
     SET_CHECKED = 63,
     /// `(script element)`: a script added an external script to the page; fetch and run it.
     RUN_SCRIPT = 70,
+    /// `(method, url, "name: value\n..." headers, body | null, body is bytes, credentials, mode) -> id`.
+    /// `__lineal.fetched(id)` is called when the answer is in.
+    FETCH_START = 71,
+    /// `(id) -> "ok\nstatus\nstatus text\nurl\nopaque\nname: value\n..." | "error\nwhy"`
+    FETCH_HEAD = 72,
+    /// `(id) -> body as text` (UTF-8 decoded). Takes the body: it can be had once.
+    FETCH_TEXT = 73,
+    /// `(id) -> body`, one character per byte. Takes the body.
+    FETCH_BYTES = 74,
+    FETCH_ABORT = 75,
+    /// `document.cookie`, read and written.
+    COOKIE_GET = 76,
+    COOKIE_SET = 77,
 }
 
 /// For engine backends: what an `import` of `specifier` inside the module `referrer` refers to.

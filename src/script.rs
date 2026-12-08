@@ -31,6 +31,9 @@ struct State {
     /// Module sources fetched ahead of the engine asking for them, by address. An entry is
     /// taken out when the engine loads it (the engine keeps the compiled module itself).
     modules: std::collections::HashMap<String, Result<String, String>>,
+    /// Answers to `fetch()` calls that the script hasn't collected yet.
+    fetches: std::collections::HashMap<u64, Result<FetchResponse, String>>,
+    next_fetch: u64,
 }
 
 impl State {
@@ -410,6 +413,69 @@ impl js::Host for PageHost<'_> {
                 self.state.requested.push(id_arg(args, 0)?);
                 Value::Undefined
             }
+            op::FETCH_START => {
+                let url = self.state.url.join(str_arg(args, 1)?).map_err(|_| "Invalid URL".to_string())?;
+                let headers = str_arg(args, 2)?
+                    .lines()
+                    .filter_map(|line| line.split_once(": ").map(|(k, v)| (k.to_owned(), v.to_owned())))
+                    .collect();
+                // A body made of bytes arrives as one character per byte.
+                let binary = args.get(4).is_some_and(Value::truthy);
+                let body = args.get(3).and_then(Value::str).map(|text| {
+                    if binary { text.chars().map(|c| c as u32 as u8).collect() } else { text.as_bytes().to_vec() }
+                });
+                let credentials = match args.get(5).and_then(Value::str) {
+                    Some("omit") => Credentials::Omit,
+                    Some("include") => Credentials::Include,
+                    _ => Credentials::SameOrigin,
+                };
+                let request = FetchRequest {
+                    method: str_arg(args, 0)?.to_ascii_uppercase(),
+                    url,
+                    headers,
+                    body,
+                    credentials,
+                    no_cors: args.get(6).and_then(Value::str) == Some("no-cors"),
+                };
+                let id = self.state.next_fetch;
+                self.state.next_fetch += 1;
+                self.state.fetcher.request(id, &self.state.url, request);
+                Value::Num(id as f64)
+            }
+            op::FETCH_HEAD => {
+                let id = args.first().and_then(Value::num).unwrap_or(0.0) as u64;
+                Value::Str(match self.state.fetches.get(&id) {
+                    Some(Ok(r)) => {
+                        let mut head =
+                            format!("ok\n{}\n{}\n{}\n{}", r.status, r.status_text, r.url, if r.opaque { 1 } else { 0 });
+                        for (name, value) in &r.headers {
+                            head += &format!("\n{name}: {value}");
+                        }
+                        head
+                    }
+                    Some(Err(why)) => format!("error\n{why}"),
+                    None => "error\nno such request".into(),
+                })
+            }
+            op::FETCH_TEXT | op::FETCH_BYTES => {
+                let id = args.first().and_then(Value::num).unwrap_or(0.0) as u64;
+                match self.state.fetches.remove(&id) {
+                    Some(Ok(r)) if op == op::FETCH_TEXT => Value::Str(String::from_utf8_lossy(&r.body).into_owned()),
+                    Some(Ok(r)) => Value::Str(r.body.iter().map(|b| *b as char).collect()),
+                    _ => Value::Str(String::new()),
+                }
+            }
+            op::FETCH_ABORT => {
+                let id = args.first().and_then(Value::num).unwrap_or(0.0) as u64;
+                self.state.fetcher.abort(id);
+                self.state.fetches.remove(&id);
+                Value::Undefined
+            }
+            op::COOKIE_GET => Value::Str(self.state.fetcher.cookies(&self.state.url)),
+            op::COOKIE_SET => {
+                self.state.fetcher.set_cookie(&self.state.url, str_arg(args, 0)?);
+                Value::Undefined
+            }
             _ => return Err(format!("host call {op} is not available")),
         })
     }
@@ -499,11 +565,56 @@ fn is_classic(kind: Option<&str>) -> bool {
 pub enum ScriptEvent {
     /// The text at `url` arrived (or could not be had).
     Resource { url: Url, result: Result<String, String> },
+    /// A `fetch()` got its answer (or failed, with why).
+    Fetched { id: u64, result: Result<FetchResponse, String> },
+}
+
+/// Which requests carry the user's cookies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Credentials {
+    Omit,
+    SameOrigin,
+    Include,
+}
+
+/// A request a script makes with `fetch()` or `XMLHttpRequest`.
+pub struct FetchRequest {
+    pub method: String,
+    pub url: Url,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub credentials: Credentials,
+    /// `mode: "no-cors"`: the request goes out, but the script may not read the answer.
+    pub no_cors: bool,
+}
+
+pub struct FetchResponse {
+    pub status: u16,
+    pub status_text: String,
+    /// The address after redirects.
+    pub url: Url,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// The script may know nothing about it (a `no-cors` answer from another origin).
+    pub opaque: bool,
 }
 
 /// How scripts get at the network. Answers come back as [`ScriptEvent`]s, through the app.
 pub trait Fetcher {
     fn fetch(&self, url: Url);
+
+    /// Starts a script's request for the page at `page`; the answer is a `Fetched` event.
+    fn request(&self, id: u64, page: &Url, request: FetchRequest);
+
+    /// Gives up on a request that hasn't been answered.
+    fn abort(&self, _id: u64) {}
+
+    /// `document.cookie` for the page at `url`.
+    fn cookies(&self, _url: &Url) -> String {
+        String::new()
+    }
+
+    fn set_cookie(&self, _url: &Url, _text: &str) {}
 
     /// Fetches right now, blocking, for a module the engine asks for that wasn't fetched ahead
     /// (one named only at run time by `import(...)`). `None` if blocking isn't possible here.
@@ -551,6 +662,8 @@ impl Scripting {
             fetcher,
             import_map: js::modules::ImportMap::default(),
             modules: std::collections::HashMap::new(),
+            fetches: std::collections::HashMap::new(),
+            next_fetch: 1,
         };
         // The runtime's first act is `dom.js`, which already talks to the page.
         let created = js::with_host(&mut PageHost { doc, state: &mut state }, || (engine.create)());
@@ -801,6 +914,11 @@ impl Scripting {
                     self.arrived.insert(url, result);
                 }
             }
+            ScriptEvent::Fetched { id, result } => {
+                self.state.fetches.insert(id, result);
+                // The body stays here until the script reads it, or lets go of the response.
+                self.glue(doc, &format!("__lineal.fetched({id})"));
+            }
         }
         self.advance(doc);
     }
@@ -818,11 +936,26 @@ impl Scripting {
         }
     }
 
+    /// With a virtual clock: lets `ms` of page time pass (timers that come due run). Used while
+    /// waiting on the network, so that timers and requests still interleave as they would live.
+    pub fn pass_time(&mut self, doc: &mut BaseDocument, ms: f64) {
+        let Some(now) = self.state.virtual_now else { return };
+        let until = now + ms;
+        let mut rounds = 0;
+        while let Some(at) = self.state.wake.filter(|at| *at <= until && rounds < 10_000) {
+            self.state.virtual_now = Some(at.max(self.state.virtual_now.unwrap_or(at)));
+            self.tick(doc);
+            rounds += 1;
+        }
+        self.state.virtual_now = Some(until);
+    }
+
     /// For `--dump`: lets up to `budget_ms` of page time pass, running timers as they come due.
     pub fn settle(&mut self, doc: &mut BaseDocument, budget_ms: f64) {
         let mut rounds = 0;
+        let limit = self.state.virtual_now.unwrap_or(0.0) + budget_ms;
         while let (Some(at), Some(now)) = (self.state.wake, self.state.virtual_now) {
-            if at > budget_ms || rounds >= 10_000 {
+            if at > limit || rounds >= 10_000 {
                 break;
             }
             self.state.virtual_now = Some(at.max(now));

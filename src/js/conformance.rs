@@ -123,7 +123,192 @@ pub fn run_pages(engine: &Engine) -> Vec<String> {
     if engine.modules {
         failures.extend(run_module_page(engine, &runtime).into_iter().map(|f| format!("modules: {f}")));
     }
+    failures.extend(run_fetch_page(engine, &runtime).into_iter().map(|f| format!("fetch: {f}")));
     failures
+}
+
+/// The `fetch` checks talk to two little servers here, one playing the page's own origin and one
+/// playing another site, so that what may and may not cross between origins is checked for real.
+fn run_fetch_page(engine: &Engine, runtime: &tokio::runtime::Runtime) -> Vec<String> {
+    let (Ok(main), Ok(other)) =
+        (std::net::TcpListener::bind("127.0.0.1:0"), std::net::TcpListener::bind("127.0.0.1:0"))
+    else {
+        return vec!["could not open test servers".into()];
+    };
+    let (main_port, other_port) = match (main.local_addr(), other.local_addr()) {
+        (Ok(a), Ok(b)) => (a.port(), b.port()),
+        _ => return vec!["test servers have no address".into()],
+    };
+    std::thread::spawn(move || test_server::serve(main, true));
+    std::thread::spawn(move || test_server::serve(other, false));
+    let url = url::Url::parse(&format!("http://127.0.0.1:{main_port}/?other={other_port}")).expect("local URL");
+    runtime.block_on(run_page(engine, include_str!("tests/fetch.html"), &url, 37))
+}
+
+/// A tiny HTTP server with the routes `tests/fetch.html` uses.
+mod test_server {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    pub fn serve(listener: TcpListener, main: bool) {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let _ = connection(stream, main);
+            });
+        }
+    }
+
+    struct Request {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Request {
+        fn header(&self, name: &str) -> &str {
+            self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).unwrap_or("")
+        }
+    }
+
+    fn connection(stream: TcpStream, main: bool) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut stream = stream;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            let mut parts = line.split_whitespace();
+            let (method, target) = (parts.next().unwrap_or("").to_owned(), parts.next().unwrap_or("/").to_owned());
+            let mut headers = Vec::new();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header)? == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = header.trim_end().split_once(": ") {
+                    headers.push((k.to_owned(), v.to_owned()));
+                }
+            }
+            let length = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.parse().ok());
+            let mut body = vec![0; length.unwrap_or(0)];
+            reader.read_exact(&mut body)?;
+            let path = target.split('?').next().unwrap_or("/").to_owned();
+            let request = Request { method, path, headers, body };
+            let (status, kind, extra, body) = if main { main_origin(&request) } else { other_origin(&request) };
+            let mut head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n", body.len());
+            for (k, v) in extra {
+                head += &format!("{k}: {v}\r\n");
+            }
+            stream.write_all(format!("{head}\r\n").as_bytes())?;
+            stream.write_all(&body)?;
+        }
+    }
+
+    type Reply = (&'static str, &'static str, Vec<(&'static str, String)>, Vec<u8>);
+
+    fn json(s: &str) -> String {
+        let mut out = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' => out += "\\\"",
+                '\\' => out += "\\\\",
+                '\r' => out += "\\r",
+                '\n' => out += "\\n",
+                c => out.push(c),
+            }
+        }
+        out + "\""
+    }
+
+    fn main_origin(r: &Request) -> Reply {
+        let text = |s: &str| s.as_bytes().to_vec();
+        match r.path.as_str() {
+            "/json" => (
+                "200 OK",
+                "application/json",
+                vec![("X-Custom", "yes".into())],
+                text(r#"{"hello": "w\u00f6rld", "n": 3}"#),
+            ),
+            "/echo" => {
+                let body = format!(
+                    r#"{{"method": {}, "body": {}, "type": {}, "cookie": {}, "auth": {}, "ua": {}, "x": {}}}"#,
+                    json(&r.method),
+                    json(&String::from_utf8_lossy(&r.body)),
+                    json(r.header("content-type")),
+                    json(r.header("cookie")),
+                    json(r.header("authorization")),
+                    json(&r.header("user-agent").chars().take(6).collect::<String>()),
+                    json(r.header("x-mine")),
+                );
+                ("200 OK", "application/json", vec![], body.into_bytes())
+            }
+            "/login" => {
+                let cookies = vec![
+                    ("Set-Cookie", "visible=1; Path=/".into()),
+                    ("Set-Cookie", "secret=hidden; Path=/; HttpOnly".into()),
+                ];
+                ("200 OK", "text/plain", cookies, text("in"))
+            }
+            "/bytes" => ("200 OK", "application/octet-stream", vec![], (0..=255).collect()),
+            "/missing" => ("404 Not Found", "text/plain", vec![], text("nope")),
+            "/slow" => {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                ("200 OK", "text/plain", vec![], text("late"))
+            }
+            "/redirect" => ("302 Found", "text/plain", vec![("Location", "/json".into())], vec![]),
+            _ => ("404 Not Found", "text/plain", vec![], text("?")),
+        }
+    }
+
+    fn other_origin(r: &Request) -> Reply {
+        let text = |s: &str| s.as_bytes().to_vec();
+        let origin = r.header("origin").to_owned();
+        let with_credentials = || {
+            vec![("Access-Control-Allow-Origin", origin.clone()), ("Access-Control-Allow-Credentials", "true".into())]
+        };
+        match (r.path.as_str(), r.method.as_str()) {
+            ("/closed", _) => ("200 OK", "text/plain", vec![], text("secret data of another site")),
+            ("/open", _) => {
+                let headers = vec![
+                    ("Access-Control-Allow-Origin", "*".into()),
+                    ("X-Hidden", "h".into()),
+                    ("X-Shown", "s".into()),
+                    ("Access-Control-Expose-Headers", "X-Shown".into()),
+                ];
+                ("200 OK", "text/plain", headers, text("public"))
+            }
+            ("/api", "OPTIONS") => {
+                let mut headers = with_credentials();
+                headers.push(("Access-Control-Allow-Methods", "PUT, POST".into()));
+                headers.push(("Access-Control-Allow-Headers", "content-type, authorization".into()));
+                ("204 No Content", "text/plain", headers, vec![])
+            }
+            ("/api", method) => {
+                let body = format!(
+                    r#"{{"method": {}, "cookie": {}, "auth": {}}}"#,
+                    json(method),
+                    json(r.header("cookie")),
+                    json(r.header("authorization"))
+                );
+                ("200 OK", "application/json", with_credentials(), body.into_bytes())
+            }
+            ("/nopreflight", "OPTIONS") => ("405 Method Not Allowed", "text/plain", vec![], text("no")),
+            ("/nopreflight", _) => {
+                ("200 OK", "text/plain", vec![("Access-Control-Allow-Origin", "*".into())], text("x"))
+            }
+            ("/setcookie", _) => {
+                let mut headers = with_credentials();
+                headers.push(("Set-Cookie", "other=1; Path=/".into()));
+                ("200 OK", "text/plain", headers, text("ok"))
+            }
+            _ => ("404 Not Found", "text/plain", vec![], text("?")),
+        }
+    }
 }
 
 /// The module checks need several files that import each other, so they live in a temporary
@@ -178,13 +363,16 @@ async fn run_page(engine: &Engine, html: &str, url: &url::Url, min_checks: usize
     let mut page = pages.page(html, url, 80, 24);
     // External scripts arrive as messages, as in the browser.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut last = std::time::Instant::now();
     while (pages.pending() > 0 || !page.scripts_idle()) && std::time::Instant::now() < deadline {
-        let next = tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await;
+        let next = tokio::time::timeout(std::time::Duration::from_millis(20), rx.recv()).await;
         if let Ok(Some(crate::app::Msg::Script { page: id, event })) = next
             && id == page.id()
         {
             page.script_event(event);
         }
+        page.pass_script_time(last.elapsed().as_secs_f64() * 1000.0);
+        last = std::time::Instant::now();
     }
     page.settle_scripts(5000.0);
     let lines: Vec<String> = take_console().into_iter().map(|l| format!("[{}] {}", l.level, l.text)).collect();

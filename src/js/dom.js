@@ -1266,8 +1266,6 @@
     elementsFromPoint() { return []; }
     execCommand() { return false; }
     open() { return this; } close() {} write() {} writeln() {}
-    get cookie() { return ""; }
-    set cookie(v) {}
   }
   handlerProps(Document.prototype);
   const document = wrap(host(OP.ROOT));
@@ -1486,6 +1484,352 @@
     constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1._other = this.port2; this.port2._other = this.port1; }
   }
 
+  // ---- bytes, blobs, forms -------------------------------------------------------------------
+  // Bodies made of bytes cross to Rust and back as strings with one character per byte.
+  const bytesToBinary = (bytes) => {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return out;
+  };
+  const binaryToBytes = (text) => {
+    const out = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i);
+    return out;
+  };
+  const toBytes = (part) => {
+    if (part instanceof Blob) return part._bytes;
+    if (part instanceof ArrayBuffer) return new Uint8Array(part);
+    if (ArrayBuffer.isView(part)) return new Uint8Array(part.buffer, part.byteOffset, part.byteLength);
+    return utf8Encode(String(part));
+  };
+  const concat = (chunks) => {
+    let size = 0;
+    for (const c of chunks) size += c.length;
+    const out = new Uint8Array(size);
+    let at = 0;
+    for (const c of chunks) { out.set(c, at); at += c.length; }
+    return out;
+  };
+  class Blob {
+    constructor(parts, options) {
+      this._bytes = concat((parts || []).map(toBytes));
+      this.type = options && options.type ? String(options.type).toLowerCase() : "";
+    }
+    get size() { return this._bytes.length; }
+    text() { return Promise.resolve(utf8Decode(this._bytes)); }
+    arrayBuffer() { return Promise.resolve(this._bytes.slice().buffer); }
+    bytes() { return Promise.resolve(this._bytes.slice()); }
+    slice(start, end, type) { const b = new Blob([this._bytes.slice(start, end)], { type: type || "" }); return b; }
+    stream() { return streamOf(this._bytes); }
+  }
+  class File extends Blob {
+    constructor(parts, name, options) { super(parts, options); this.name = String(name); this.lastModified = (options && options.lastModified) || Date.now(); }
+  }
+  class FileReader extends EventTarget {
+    constructor() { super(); this.readyState = 0; this.result = null; this.error = null; }
+    _finish(result) {
+      setTimeout(() => {
+        this.readyState = 2; this.result = result;
+        for (const type of ["load", "loadend"]) { const ev = new Event(type); if (typeof this["on" + type] === "function") guarded(this["on" + type], this, [ev]); this.dispatchEvent(ev); }
+      }, 0);
+    }
+    readAsText(blob) { this.readyState = 1; this._finish(utf8Decode(blob._bytes)); }
+    readAsArrayBuffer(blob) { this.readyState = 1; this._finish(blob._bytes.slice().buffer); }
+    readAsDataURL(blob) { this.readyState = 1; this._finish("data:" + (blob.type || "application/octet-stream") + ";base64," + btoa(bytesToBinary(blob._bytes))); }
+    readAsBinaryString(blob) { this.readyState = 1; this._finish(bytesToBinary(blob._bytes)); }
+    abort() {}
+  }
+  class FormData {
+    constructor(form) {
+      this._list = [];
+      if (!form) return;
+      for (const el of form.elements) {
+        const name = el.getAttribute("name");
+        if (!name || el.disabled || el.closest("fieldset[disabled]")) continue;
+        const kind = el.localName === "input" ? el.type : el.localName;
+        if (kind === "checkbox" || kind === "radio") { if (el.checked) this._list.push([name, el.getAttribute("value") === null ? "on" : el.value]); }
+        else if (kind === "select") { for (const o of el.selectedOptions) this._list.push([name, o.value]); }
+        else if (kind === "input" || kind === "textarea" || !/^(button|submit|reset|image|file|fieldset|output)$/.test(kind)) this._list.push([name, el.value]);
+      }
+    }
+    append(name, value, filename) { this._list.push([String(name), value instanceof Blob ? (value instanceof File ? value : new File([value], filename || "blob", { type: value.type })) : String(value)]); }
+    set(name, value, filename) { this.delete(name); this.append(name, value, filename); }
+    get(name) { const p = this._list.find((x) => x[0] === name); return p ? p[1] : null; }
+    getAll(name) { return this._list.filter((x) => x[0] === name).map((x) => x[1]); }
+    has(name) { return this._list.some((x) => x[0] === name); }
+    delete(name) { this._list = this._list.filter((x) => x[0] !== name); }
+    forEach(f, self) { for (const [k, v] of this._list) f.call(self, v, k, this); }
+    keys() { return this._list.map((p) => p[0])[Symbol.iterator](); }
+    values() { return this._list.map((p) => p[1])[Symbol.iterator](); }
+    entries() { return this._list.map((p) => [p[0], p[1]])[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+
+  // ---- streams (just enough to hand a body over in one piece) -------------------------------
+  class ReadableStream {
+    constructor(source) {
+      this._chunks = []; this._closed = false; this._waiting = null; this.locked = false; this._error = null;
+      const controller = {
+        enqueue: (chunk) => { if (this._waiting) { const w = this._waiting; this._waiting = null; w.resolve({ value: chunk, done: false }); } else this._chunks.push(chunk); },
+        close: () => { this._closed = true; if (this._waiting) { const w = this._waiting; this._waiting = null; w.resolve({ value: undefined, done: true }); } },
+        error: (e) => { this._error = e; this._closed = true; if (this._waiting) { const w = this._waiting; this._waiting = null; w.reject(e); } },
+        desiredSize: 1,
+      };
+      this._source = source || {};
+      this._controller = controller;
+      if (this._source.start) guarded(this._source.start, this._source, [controller]);
+    }
+    getReader() {
+      if (this.locked) throw new TypeError("The stream is locked");
+      this.locked = true;
+      const stream = this;
+      let release;
+      const closed = new Promise((r) => { release = r; });
+      return {
+        closed,
+        read() {
+          if (stream._chunks.length) return Promise.resolve({ value: stream._chunks.shift(), done: false });
+          if (stream._error) return Promise.reject(stream._error);
+          if (stream._closed) { release(); return Promise.resolve({ value: undefined, done: true }); }
+          const p = new Promise((resolve, reject) => { stream._waiting = { resolve, reject }; });
+          if (stream._source.pull) guarded(stream._source.pull, stream._source, [stream._controller]);
+          return p;
+        },
+        releaseLock() { stream.locked = false; },
+        cancel(reason) { stream._chunks = []; stream._closed = true; if (stream._source.cancel) guarded(stream._source.cancel, stream._source, [reason]); release(); return Promise.resolve(); },
+      };
+    }
+    cancel(reason) { return this.getReader().cancel(reason); }
+    tee() {
+      const reader = this.getReader(), outs = [null, null];
+      const make = (i) => new ReadableStream({ start(c) { outs[i] = c; } });
+      const a = make(0), b = make(1);
+      const pump = () => reader.read().then(({ value, done }) => { if (done) { outs[0].close(); outs[1].close(); } else { outs[0].enqueue(value); outs[1].enqueue(value); pump(); } });
+      pump();
+      return [a, b];
+    }
+    pipeThrough(transform) { const reader = this.getReader(), w = transform.writable.getWriter(); const pump = () => reader.read().then(({ value, done }) => (done ? w.close() : w.write(value).then(pump))); pump(); return transform.readable; }
+    async *[Symbol.asyncIterator]() { const reader = this.getReader(); for (;;) { const { value, done } = await reader.read(); if (done) return; yield value; } }
+  }
+  const streamOf = (bytes) => new ReadableStream({ start(c) { if (bytes.length) c.enqueue(bytes); c.close(); } });
+
+  // ---- fetch --------------------------------------------------------------------------------
+  class Headers {
+    constructor(init) {
+      this._map = new Map();
+      if (init instanceof Headers) for (const [k, v] of init._map) this._map.set(k, v);
+      else if (Array.isArray(init)) for (const [k, v] of init) this.append(k, v);
+      else if (init && typeof init === "object") for (const k of Object.keys(init)) this.append(k, init[k]);
+    }
+    append(name, value) { name = String(name).toLowerCase(); const cur = this._map.get(name); this._map.set(name, cur === undefined ? String(value).trim() : cur + ", " + String(value).trim()); }
+    set(name, value) { this._map.set(String(name).toLowerCase(), String(value).trim()); }
+    get(name) { const v = this._map.get(String(name).toLowerCase()); return v === undefined ? null : v; }
+    has(name) { return this._map.has(String(name).toLowerCase()); }
+    delete(name) { this._map.delete(String(name).toLowerCase()); }
+    getSetCookie() { return []; }
+    forEach(f, self) { for (const [k, v] of this.entries()) f.call(self, v, k, this); }
+    keys() { return Array.from(this._map.keys()).sort()[Symbol.iterator](); }
+    values() { return Array.from(this._map.keys()).sort().map((k) => this._map.get(k))[Symbol.iterator](); }
+    entries() { return Array.from(this._map.keys()).sort().map((k) => [k, this._map.get(k)])[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  // What a request or response body is made from: [bytes, content type or null].
+  const extractBody = (body) => {
+    if (body === null || body === undefined) return [null, null];
+    if (typeof body === "string") return [utf8Encode(body), "text/plain;charset=UTF-8"];
+    if (body instanceof URLSearchParams) return [utf8Encode(body.toString()), "application/x-www-form-urlencoded;charset=UTF-8"];
+    if (body instanceof Blob) return [body._bytes, body.type || null];
+    if (body instanceof FormData) {
+      const boundary = "----LinealFormBoundary" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+      const parts = [], quote = (s) => String(s).replace(/\r?\n/g, "%0D%0A").replace(/"/g, "%22");
+      for (const [name, value] of body._list) {
+        if (value instanceof Blob) {
+          parts.push(utf8Encode("--" + boundary + '\r\nContent-Disposition: form-data; name="' + quote(name) + '"; filename="' + quote(value.name) + '"\r\nContent-Type: ' + (value.type || "application/octet-stream") + "\r\n\r\n"), value._bytes, utf8Encode("\r\n"));
+        } else parts.push(utf8Encode("--" + boundary + '\r\nContent-Disposition: form-data; name="' + quote(name) + '"\r\n\r\n' + value + "\r\n"));
+      }
+      parts.push(utf8Encode("--" + boundary + "--\r\n"));
+      return [concat(parts), "multipart/form-data; boundary=" + boundary];
+    }
+    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return [toBytes(body).slice(), null];
+    if (body instanceof ReadableStream) throw new TypeError("Streaming request bodies are not supported");
+    return [utf8Encode(String(body)), "text/plain;charset=UTF-8"];
+  };
+  // Lets Rust drop a response body nobody read once the response object is gone.
+  const unread = typeof FinalizationRegistry === "function" ? new FinalizationRegistry((id) => host(OP.FETCH_ABORT, id)) : null;
+  const bodyMethods = {
+    // The bytes, taken from wherever they still are. Can be had once.
+    _take() {
+      if (this.bodyUsed) return Promise.reject(new TypeError("The body has already been read"));
+      this.bodyUsed = true;
+      if (this._bytes === undefined && this._id !== undefined) { this._bytes = binaryToBytes(host(OP.FETCH_BYTES, this._id)); this._id = undefined; }
+      return Promise.resolve(this._bytes || new Uint8Array(0));
+    },
+    text() {
+      // Straight from Rust as text when the body hasn't been pulled into script memory yet.
+      if (!this.bodyUsed && this._bytes === undefined && this._id !== undefined) { this.bodyUsed = true; const id = this._id; this._id = undefined; return Promise.resolve(host(OP.FETCH_TEXT, id)); }
+      return this._take().then(utf8Decode);
+    },
+    json() { return this.text().then(JSON.parse); },
+    arrayBuffer() { return this._take().then((b) => b.slice().buffer); },
+    bytes() { return this._take().then((b) => b.slice()); },
+    blob() { return this._take().then((b) => new Blob([b], { type: this.headers.get("content-type") || "" })); },
+    formData() {
+      return this.text().then((text) => {
+        const form = new FormData();
+        for (const [k, v] of new URLSearchParams(text)) form.append(k, v);
+        return form;
+      });
+    },
+  };
+  const bodyGetter = { configurable: true, get() {
+    if (this._bytes === undefined && this._id === undefined) return null;
+    if (!this._stream) { const self = this; this._stream = new ReadableStream({ start(c) { self._take().then((b) => { if (b.length) c.enqueue(b); c.close(); }, (e) => c.error(e)); } }); }
+    return this._stream;
+  } };
+  class Response {
+    constructor(body, init) {
+      init = init || {};
+      this.status = init.status === undefined ? 200 : init.status;
+      this.statusText = init.statusText === undefined ? "" : String(init.statusText);
+      this.headers = new Headers(init.headers);
+      this.type = "default"; this.url = ""; this.redirected = false; this.bodyUsed = false;
+      const [bytes, type] = extractBody(body);
+      if (bytes) this._bytes = bytes;
+      if (type && !this.headers.has("content-type")) this.headers.set("content-type", type);
+    }
+    get ok() { return this.status >= 200 && this.status < 300; }
+    clone() {
+      if (this.bodyUsed) throw new TypeError("The body has already been read");
+      if (this._bytes === undefined && this._id !== undefined) { this._bytes = binaryToBytes(host(OP.FETCH_BYTES, this._id)); this._id = undefined; }
+      const copy = new Response(this._bytes === undefined ? null : this._bytes.slice(), { status: this.status, statusText: this.statusText, headers: this.headers });
+      copy.type = this.type; copy.url = this.url; copy.redirected = this.redirected;
+      return copy;
+    }
+    static error() { const r = new Response(null, { status: 0 }); r.type = "error"; return r; }
+    static redirect(url, status) { return new Response(null, { status: status || 302, headers: { location: String(url) } }); }
+    static json(data, init) { const r = new Response(JSON.stringify(data), init); if (!(init && init.headers && new Headers(init.headers).has("content-type"))) r.headers.set("content-type", "application/json"); return r; }
+  }
+  define(Response.prototype, bodyMethods);
+  Object.defineProperty(Response.prototype, "body", bodyGetter);
+  class Request {
+    constructor(input, init) {
+      init = init || {};
+      const from = input instanceof Request ? input : null;
+      const parts = parseURL(from ? from.url : String(input), host(OP.LOCATION));
+      if (!parts) throw new TypeError("Invalid URL: " + input);
+      this.url = parts[0];
+      this.method = String(init.method || (from ? from.method : "GET")).toUpperCase();
+      this.headers = new Headers(init.headers || (from ? from.headers : undefined));
+      this.credentials = init.credentials || (from ? from.credentials : "same-origin");
+      this.mode = init.mode || (from ? from.mode : "cors");
+      this.cache = init.cache || (from ? from.cache : "default");
+      this.redirect = init.redirect || (from ? from.redirect : "follow");
+      this.referrer = "about:client"; this.referrerPolicy = init.referrerPolicy || ""; this.integrity = init.integrity || ""; this.keepalive = !!init.keepalive;
+      this.signal = init.signal || (from ? from.signal : null) || new AbortController().signal;
+      this.destination = ""; this.bodyUsed = false;
+      const [bytes, type] = init.body !== undefined && init.body !== null ? extractBody(init.body) : [from && from._bytes ? from._bytes : null, null];
+      if (bytes && (this.method === "GET" || this.method === "HEAD")) throw new TypeError("A GET or HEAD request cannot have a body");
+      if (bytes) this._bytes = bytes;
+      if (type && !this.headers.has("content-type")) this.headers.set("content-type", type);
+    }
+    clone() { return new Request(this); }
+  }
+  define(Request.prototype, bodyMethods);
+  Object.defineProperty(Request.prototype, "body", bodyGetter);
+
+  const fetching = new Map(); // id -> { resolve, reject, request, stop }
+  const fetch = (input, init) => new Promise((resolve, reject) => {
+    const request = new Request(input, init), signal = request.signal;
+    if (signal.aborted) { reject(signal.reason); return; }
+    const head = Array.from(request.headers._map, ([k, v]) => k + ": " + v.replace(/[\r\n]/g, " ")).join("\n");
+    const body = request._bytes ? bytesToBinary(request._bytes) : null;
+    const id = host(OP.FETCH_START, request.method, request.url, head, body, true, request.credentials, request.mode);
+    const stop = () => { if (fetching.delete(id)) { host(OP.FETCH_ABORT, id); reject(signal.reason); } };
+    signal.addEventListener("abort", stop, { once: true });
+    fetching.set(id, { resolve, reject, request, stop });
+  });
+  const fetched = (id) => {
+    const waiting = fetching.get(id);
+    if (!waiting) { host(OP.FETCH_ABORT, id); return; }
+    fetching.delete(id);
+    waiting.request.signal.removeEventListener("abort", waiting.stop);
+    const head = host(OP.FETCH_HEAD, id).split("\n");
+    if (head[0] !== "ok") { host(OP.FETCH_ABORT, id); waiting.reject(new TypeError("Failed to fetch: " + head.slice(1).join(" "))); return; }
+    const response = new Response(null, { status: Number(head[1]), statusText: head[2] });
+    response.url = head[3];
+    response.redirected = head[3] !== waiting.request.url;
+    response.type = head[4] === "1" ? "opaque" : parseURL(head[3])[8] === global.origin ? "basic" : "cors";
+    for (const line of head.slice(5)) { const i = line.indexOf(": "); if (i > 0) response.headers.append(line.slice(0, i), line.slice(i + 2)); }
+    if (head[4] !== "1" && waiting.request.method !== "HEAD") { response._id = id; if (unread) unread.register(response, id); } else host(OP.FETCH_ABORT, id);
+    waiting.resolve(response);
+  };
+
+  class XMLHttpRequestUpload extends EventTarget {}
+  class XMLHttpRequest extends EventTarget {
+    constructor() {
+      super();
+      this.readyState = 0; this.status = 0; this.statusText = ""; this.responseType = ""; this.responseURL = ""; this.timeout = 0; this.withCredentials = false;
+      this.upload = new XMLHttpRequestUpload();
+      this._headers = new Headers(); this._response = null; this._text = ""; this._value = null; this._controller = null; this._sent = false;
+    }
+    _fire(type) { const ev = new Event(type); ev.loaded = this._text.length; ev.total = this._text.length; ev.lengthComputable = true; this.dispatchEvent(ev); }
+    _state(n) { this.readyState = n; this._fire("readystatechange"); }
+    open(method, url, async) {
+      if (async === false) throw new DOMException("Synchronous XMLHttpRequest is not supported", "NotSupportedError");
+      const parts = parseURL(String(url), host(OP.LOCATION));
+      if (!parts) throw new DOMException("Invalid URL", "SyntaxError");
+      this._method = String(method).toUpperCase(); this._url = parts[0]; this._headers = new Headers(); this._sent = false;
+      this.status = 0; this.statusText = ""; this._response = null; this._text = ""; this._value = null;
+      this._state(1);
+    }
+    setRequestHeader(name, value) { if (this.readyState !== 1 || this._sent) throw new DOMException("The request is not open", "InvalidStateError"); this._headers.append(name, value); }
+    send(body) {
+      if (this.readyState !== 1 || this._sent) throw new DOMException("The request is not open", "InvalidStateError");
+      this._sent = true;
+      const controller = (this._controller = new AbortController());
+      let timer = 0;
+      if (this.timeout > 0) timer = setTimeout(() => { this._timedOut = true; controller.abort(); }, this.timeout);
+      const done = (type) => { clearTimeout(timer); this._controller = null; this._state(4); this._fire(type); this._fire("loadend"); };
+      this._fire("loadstart");
+      fetch(this._url, { method: this._method, headers: this._headers, body: body === undefined || this._method === "GET" || this._method === "HEAD" ? null : body, credentials: this.withCredentials ? "include" : "same-origin", signal: controller.signal })
+        .then((response) => {
+          this._response = response; this.status = response.status; this.statusText = response.statusText; this.responseURL = response.url;
+          this._state(2);
+          return response.arrayBuffer();
+        })
+        .then((buffer) => {
+          const bytes = new Uint8Array(buffer);
+          this._text = this.responseType === "" || this.responseType === "text" || this.responseType === "json" ? utf8Decode(bytes) : "";
+          if (this.responseType === "arraybuffer") this._value = buffer;
+          else if (this.responseType === "blob") this._value = new Blob([bytes], { type: this._response.headers.get("content-type") || "" });
+          else if (this.responseType === "json") { try { this._value = JSON.parse(this._text); } catch (e) { this._value = null; } }
+          this._state(3);
+          done("load");
+        })
+        .catch(() => { this.status = 0; this.statusText = ""; done(this._timedOut ? "timeout" : this._aborted ? "abort" : "error"); });
+    }
+    abort() { if (this._controller) { this._aborted = true; this._controller.abort(); } }
+    get responseText() { if (this.responseType !== "" && this.responseType !== "text") throw new DOMException("responseText is only available for text responses", "InvalidStateError"); return this._text; }
+    get response() { return this.responseType === "" || this.responseType === "text" ? this._text : this._value; }
+    get responseXML() { return null; }
+    getResponseHeader(name) { return this._response ? this._response.headers.get(name) : null; }
+    getAllResponseHeaders() { return this._response ? Array.from(this._response.headers, ([k, v]) => k + ": " + v + "\r\n").join("") : ""; }
+    overrideMimeType() {}
+  }
+  for (const [k, v] of Object.entries({ UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 })) { XMLHttpRequest[k] = v; XMLHttpRequest.prototype[k] = v; }
+  for (const cls of [XMLHttpRequest, XMLHttpRequestUpload]) {
+    for (const name of ["readystatechange", "load", "error", "abort", "timeout", "loadstart", "loadend", "progress"]) {
+      const key = Symbol(name);
+      Object.defineProperty(cls.prototype, "on" + name, {
+        configurable: true,
+        get() { return this[key] || null; },
+        set(fn) { if (this[key]) this.removeEventListener(name, this[key]); this[key] = typeof fn === "function" ? fn : null; if (this[key]) this.addEventListener(name, this[key]); },
+      });
+    }
+  }
+  navigator.sendBeacon = (url, data) => { fetch(url, { method: "POST", body: data === undefined ? null : data, credentials: "include", keepalive: true }).catch(() => {}); return true; };
+  Object.defineProperty(Document.prototype, "cookie", { configurable: true, get() { return host(OP.COOKIE_GET); }, set(v) { host(OP.COOKIE_SET, String(v)); } });
+
   // The global object is the window.
   const windowProto = Object.create(EventTarget.prototype);
   handlerProps(windowProto, ["error"]);
@@ -1521,6 +1865,7 @@
     PerformanceObserver: Object.assign(class PerformanceObserver extends Observer {}, { supportedEntryTypes: [] }),
     Node, CharacterData, Text, Comment, Element, HTMLElement, SVGElement, HTMLUnknownElement, DocumentFragment, Document, HTMLDocument: Document,
     NodeList, HTMLCollection, DOMTokenList, Attr, URL, URLSearchParams, TextEncoder, TextDecoder, MessageChannel, MessagePort,
+    fetch, Headers, Request, Response, XMLHttpRequest, XMLHttpRequestUpload, FormData, Blob, File, FileReader, ReadableStream,
     Window: function Window() { throw new TypeError("Illegal constructor"); },
     NodeFilter: { SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
   }, exported));
@@ -1544,6 +1889,8 @@
       },
       // `document.currentScript` while a script runs.
       script(id) { internal.currentScript = id === null ? null : wrap(id); },
+      // A fetch() got its answer.
+      fetched(id) { fetched(id); wake(); },
       // An external script finished (or could not be loaded): tell whoever is listening on it.
       scriptDone(id, ok) {
         const el = wrap(id);

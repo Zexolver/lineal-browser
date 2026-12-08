@@ -1,0 +1,82 @@
+<!doctype html><title>fetch checks</title><body><script>
+"use strict";
+let checks = 0;
+const eq = (name, got, want) => { checks++; const g = JSON.stringify(got), w = JSON.stringify(want); if (g !== w) console.log("FAIL " + name + ": got " + g + ", wanted " + w); };
+const OTHER = location.origin.replace(/:\d+$/, ":" + new URLSearchParams(location.search).get("other"));
+const fails = async (name, promise, kind) => { try { await promise; eq(name, "resolved", "rejected"); } catch (e) { eq(name, e.name, kind || "TypeError"); } };
+(async () => {
+  try {
+    // The page itself is handed to the browser by the test, so the cookies come from here.
+    await fetch("/login");
+    let r = await fetch("/json");
+    eq("status", [r.status, r.ok, r.statusText, r.type, r.url.endsWith("/json"), r.redirected, r.headers.get("content-type"), r.headers.get("X-Custom"), r.bodyUsed], [200, true, "OK", "basic", true, false, "application/json", "yes", false]);
+    eq("json", await r.json(), { hello: "wörld", n: 3 });
+    eq("bodyUsed", r.bodyUsed, true);
+    await fails("second read", r.text());
+    r = await fetch("/json"); const copy = r.clone();
+    eq("clone", [(await r.text()).length, (await copy.json()).n], [31, 3]);
+    r = await fetch("/missing");
+    eq("404 resolves", [r.status, r.ok, await r.text()], [404, false, "nope"]);
+    r = await fetch("/redirect");
+    eq("redirect followed", [r.status, r.redirected, r.url.endsWith("/json")], [200, true, true]);
+    const bytes = new Uint8Array(await (await fetch("/bytes")).arrayBuffer());
+    eq("binary body", [bytes.length, bytes[0], bytes[127], bytes[128], bytes[255]], [256, 0, 127, 128, 255]);
+    eq("blob", [(await (await fetch("/bytes")).blob()).size, (await (await fetch("/json")).blob()).type], [256, "application/json"]);
+    const reader = (await fetch("/json")).body.getReader(); const first = await reader.read(), second = await reader.read();
+    eq("body stream", [first.done, first.value.length, second.done], [false, 31, true]);
+
+    r = await (await fetch("/echo", { method: "POST", body: JSON.stringify({ a: 1 }), headers: { "Content-Type": "application/json", "X-Mine": "m", "User-Agent": "spoof", "Cookie": "forged=1" } })).json();
+    eq("POST json", [r.method, r.body, r.type, r.x, r.ua], ["POST", '{"a":1}', "application/json", "m", "Lineal"]);
+    eq("cookies go to the same origin, a script cannot forge them", r.cookie.split("; ").sort(), ["secret=hidden", "visible=1"]);
+    r = await (await fetch("/echo", { method: "POST", body: new URLSearchParams({ q: "a b", z: "é" }) })).json();
+    eq("POST form", [r.body, r.type], ["q=a+b&z=%C3%A9", "application/x-www-form-urlencoded;charset=UTF-8"]);
+    const form = new FormData(); form.append("field", "value"); form.append("file", new Blob(["file body"], { type: "text/plain" }), "a.txt");
+    r = await (await fetch("/echo", { method: "PUT", body: form })).json();
+    eq("PUT multipart", [r.method, r.type.startsWith("multipart/form-data; boundary="), r.body.includes('name="field"\r\n\r\nvalue'), r.body.includes('filename="a.txt"'), r.body.includes("file body")], ["PUT", true, true, true, true]);
+    r = await (await fetch("/echo", { method: "POST", body: new Uint8Array([104, 105]) })).json();
+    eq("POST bytes", r.body, "hi");
+    r = await (await fetch("/echo", { credentials: "omit" })).json();
+    eq("credentials omit", r.cookie, "");
+    await fails("GET with a body", fetch("/echo", { body: "x" }));
+    await fails("bad URL", fetch("http://"));
+
+    eq("document.cookie hides HttpOnly", document.cookie, "visible=1");
+    document.cookie = "mine=2; Path=/"; document.cookie = "secret=overwritten; Path=/";
+    eq("document.cookie set", document.cookie.split("; ").sort(), ["mine=2", "visible=1"]);
+    eq("the HttpOnly cookie is intact", (await (await fetch("/echo")).json()).cookie.includes("secret=hidden"), true);
+
+    await fails("another origin without permission", fetch(OTHER + "/closed"));
+    r = await fetch(OTHER + "/open");
+    eq("another origin with permission", [r.status, r.type, await r.text(), r.headers.get("x-hidden"), r.headers.get("x-shown"), r.headers.get("content-type")], [200, "cors", "public", null, "s", "text/plain"]);
+    r = await fetch(OTHER + "/closed", { mode: "no-cors" });
+    eq("no-cors answer is opaque", [r.type, r.status, await r.text()], ["opaque", 0, ""]);
+    await fetch(OTHER + "/setcookie", { credentials: "include" });
+    r = await (await fetch(OTHER + "/api", { method: "PUT", headers: { Authorization: "Bearer t", "Content-Type": "application/json" }, body: "{}", credentials: "include" })).json();
+    eq("preflighted request with credentials to the same site", [r.method, r.auth, r.cookie.includes("other=1")], ["PUT", "Bearer t", true]);
+    r = await (await fetch(OTHER + "/api")).json();
+    eq("no cookies to another origin by default", r.cookie, "");
+    await fails("preflight refused", fetch(OTHER + "/nopreflight", { method: "DELETE" }));
+    await fails("header not allowed by preflight", fetch(OTHER + "/api", { headers: { "X-Not-Allowed": "1" } }));
+
+    const ctl = new AbortController(); const slow = fetch("/slow", { signal: ctl.signal }); setTimeout(() => ctl.abort(), 50);
+    await fails("abort", slow, "AbortError");
+    await fails("already aborted", fetch("/json", { signal: AbortSignal.abort() }), "AbortError");
+
+    const h = new Headers({ "Content-Type": "a", "X-B": "1" }); h.append("x-b", "2"); h.set("Accept", "*/*");
+    eq("Headers", [h.get("content-type"), h.get("X-B"), h.has("accept"), [...h.keys()], h.get("none")], ["a", "1, 2", true, ["accept", "content-type", "x-b"], null]);
+    const made = new Response('{"k":1}', { status: 201, headers: { "X-A": "b" } });
+    eq("Response()", [made.status, made.ok, made.headers.get("x-a"), made.headers.get("content-type"), await made.json()], [201, true, "b", "text/plain;charset=UTF-8", { k: 1 }]);
+    eq("Response.json", [(await Response.json({ z: 1 }).text()), Response.json({}).headers.get("content-type"), Response.error().type], ['{"z":1}', "application/json", "error"]);
+    const req = new Request("/x?y=1", { method: "post", body: "b", headers: { A: "1" } });
+    eq("Request()", [req.method, req.url.endsWith("/x?y=1"), req.headers.get("a"), await req.text(), req.credentials, req.mode], ["POST", true, "1", "b", "same-origin", "cors"]);
+
+    const xhr = await new Promise((resolve) => { const x = new XMLHttpRequest(); const states = []; x.onreadystatechange = () => states.push(x.readyState); x.onload = () => resolve([x, states]); x.open("POST", "/echo"); x.setRequestHeader("Content-Type", "application/json"); x.send('{"x":2}'); });
+    eq("XMLHttpRequest", [xhr[0].status, JSON.parse(xhr[0].responseText).body, xhr[0].getResponseHeader("Content-Type"), xhr[1], xhr[0].readyState], [200, '{"x":2}', "application/json", [1, 2, 3, 4], 4]);
+    const xj = await new Promise((resolve) => { const x = new XMLHttpRequest(); x.responseType = "json"; x.addEventListener("loadend", () => resolve(x)); x.open("GET", "/json"); x.send(); });
+    eq("XMLHttpRequest json", [xj.response.n, xj.status], [3, 200]);
+    const xe = await new Promise((resolve) => { const x = new XMLHttpRequest(); x.onerror = () => resolve("error:" + x.status); x.onload = () => resolve("load"); x.open("GET", OTHER + "/closed"); x.send(); });
+    eq("XMLHttpRequest blocked by CORS", xe, "error:0");
+  } catch (e) { checks++; console.log("FAIL threw " + e.name + ": " + e.message); }
+  console.log("DONE " + checks);
+})();
+</script>
