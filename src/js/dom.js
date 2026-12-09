@@ -33,7 +33,11 @@
       if (typeof v === "bigint") return v + "n";
       return String(v);
     }
-    if (v instanceof Error) return (v.name || "Error") + ": " + v.message;
+    if (v instanceof Error) {
+      // As a browser's console does, an error that is logged says where it came from.
+      const frames = depth === 0 && typeof v.stack === "string" ? v.stack.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("at ")).slice(0, 5) : [];
+      return (v.name || "Error") + ": " + v.message + frames.map((f) => "\n    " + f).join("");
+    }
     if (v && v[ID] !== undefined) return v.nodeType === 1 ? "<" + v.localName + ">" : v.nodeName;
     if (depth > 2) return Array.isArray(v) ? "[…]" : "{…}";
     try {
