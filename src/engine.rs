@@ -225,8 +225,163 @@ pub(crate) fn resolve(doc: &mut BaseDocument) {
     if doc.is_animating() {
         doc.resolve(leap());
     }
+    relayout_stale_text(doc, |doc| doc.resolve(leap()));
     fix_containing_blocks(doc);
+    hide_clipped_away(doc);
     place_hoisted(doc);
+}
+
+/// Text meant for screen readers only is kept out of sight with a clip that hides all of its
+/// box (`clip-path: inset(50%)`, `clip: rect(0 0 0 0)`) on an absolutely positioned box with
+/// `overflow: hidden`. Blitz paints neither clip, so the text showed ("Unread" all over
+/// GitHub's issue list). Such a box gets no size: its overflow clip then hides what is in it.
+fn hide_clipped_away(doc: &mut BaseDocument) {
+    use style::computed_values::overflow_x::T as Overflow;
+    use style::computed_values::position::T as Position;
+    use style::properties::PropertyId;
+    let (Ok(clip_path), Ok(clip)) =
+        (PropertyId::parse_enabled_for_all_content("clip-path"), PropertyId::parse_enabled_for_all_content("clip"))
+    else {
+        return;
+    };
+    let (Err(clip_path), Err(clip)) = (clip_path.as_shorthand(), clip.as_shorthand()) else { return };
+    let hidden: Vec<blitz_dom::NodeId> = doc
+        .tree()
+        .iter()
+        .filter(|(_, node)| {
+            let Some(styles) = node.primary_styles() else { return false };
+            let clips = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Clip);
+            if !matches!(styles.clone_position(), Position::Absolute | Position::Fixed)
+                || !clips(styles.clone_overflow_x())
+                || !clips(styles.clone_overflow_y())
+            {
+                return false;
+            }
+            let size = node.final_layout().size;
+            if size.width <= 0.0 && size.height <= 0.0 {
+                return false;
+            }
+            let all = |id| clips_all(&styles.computed_value_to_string(id), size.width, size.height);
+            all(clip_path) || all(clip)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    for id in hidden {
+        if let Some(node) = doc.get_node_mut(id) {
+            node.final_layout_mut().size = Default::default();
+            node.unrounded_layout_mut().size = Default::default();
+        }
+    }
+}
+
+/// Whether a computed `clip-path` (`inset(...)`) or `clip` (`rect(...)`) leaves nothing of a
+/// box this big.
+fn clips_all(value: &str, width: f32, height: f32) -> bool {
+    let length = |token: &str, of: f32| -> Option<f32> {
+        if let Some(p) = token.strip_suffix('%') {
+            p.parse::<f32>().ok().map(|p| p / 100.0 * of)
+        } else {
+            token.strip_suffix("px").unwrap_or(token).parse().ok()
+        }
+    };
+    let args = |prefix: &str| -> Option<Vec<String>> {
+        let inner = value.trim().strip_prefix(prefix)?.strip_suffix(')')?;
+        // (`inset()` may end with `round ...`: the corners do not matter here.)
+        let inner = inner.split(" round ").next()?;
+        Some(inner.split([' ', ',']).filter(|t| !t.is_empty()).map(str::to_owned).collect())
+    };
+    if let Some(a) = args("inset(") {
+        // 1 to 4 values: top, right, bottom, left (as margins are written).
+        let get = |i: usize| a.get(i).map(String::as_str);
+        let (t, r, b, l) = match a.len() {
+            1 => (get(0), get(0), get(0), get(0)),
+            2 => (get(0), get(1), get(0), get(1)),
+            3 => (get(0), get(1), get(2), get(1)),
+            4 => (get(0), get(1), get(2), get(3)),
+            _ => return false,
+        };
+        let v = |t: Option<&str>, of| t.and_then(|t| length(t, of));
+        let (Some(t), Some(r), Some(b), Some(l)) = (v(t, height), v(r, width), v(b, height), v(l, width)) else {
+            return false;
+        };
+        return t + b >= height || l + r >= width;
+    }
+    if let Some(a) = args("rect(") {
+        // top, right, bottom, left as offsets from the top left corner; `auto` is the edge.
+        let v = |i: usize, edge: f32| a.get(i).and_then(|t| if t == "auto" { Some(edge) } else { length(t, edge) });
+        let (Some(t), Some(r), Some(b), Some(l)) = (v(0, 0.0), v(1, width), v(2, height), v(3, 0.0)) else {
+            return false;
+        };
+        return b <= t || r <= l;
+    }
+    false
+}
+
+/// Blitz breaks an element's text into lines both when it is measured and when it is laid out,
+/// in one shared layout. A measurement that comes after the final layout (a grid measuring its
+/// items at their narrowest, say) leaves the text broken for the wrong width, and the layout
+/// cache keeps it that way: on GitHub's issue list every title stood one letter per line in
+/// its full-width box. These are text broken for another width than its box's that runs out of
+/// the box; laying them out again comes out right (the narrow measurement is cached by then).
+/// Each is (node, the width it was broken at, its box's width) in bits.
+fn stale_text(doc: &BaseDocument) -> Vec<(blitz_dom::NodeId, u32, u32)> {
+    let scale = doc.viewport().scale();
+    STUCK_TEXT.with_borrow(|stuck| {
+        doc.tree()
+            .iter()
+            .filter_map(|(id, node)| {
+                let text = node.element_data()?.inline_layout_data.as_ref()?;
+                let l = node.unrounded_layout();
+                let width = l.size.width
+                    - l.padding.left
+                    - l.padding.right
+                    - l.border.left
+                    - l.border.right
+                    - l.scrollbar_size.width;
+                let height = l.size.height
+                    - l.padding.top
+                    - l.padding.bottom
+                    - l.border.top
+                    - l.border.bottom
+                    - l.scrollbar_size.height;
+                let broken_at = text.layout.layout_max_advance() / scale;
+                // (A narrow break that still fits its box is left alone: some are right.)
+                let stale = text.layout.len() > 1
+                    && width > 0.0
+                    && broken_at.is_finite()
+                    && (broken_at - width).abs() > 2.0
+                    && text.layout.height() / scale > height + 2.0;
+                let key = (id, broken_at.to_bits(), width.to_bits());
+                (stale && !stuck.contains(&key)).then_some(key)
+            })
+            .collect()
+    })
+}
+
+thread_local! {
+    /// Text that a second layout left as it was (some narrow breaks are right): not tried again.
+    static STUCK_TEXT: std::cell::RefCell<std::collections::HashSet<(blitz_dom::NodeId, u32, u32)>> = Default::default();
+}
+
+/// Lays out again the text [`stale_text`] finds, once.
+fn relayout_stale_text(doc: &mut BaseDocument, mut resolve: impl FnMut(&mut BaseDocument)) {
+    let stale = stale_text(doc);
+    if stale.is_empty() {
+        return;
+    }
+    for &(id, ..) in &stale {
+        if let Some(node) = doc.get_node_mut(id) {
+            node.insert_damage(style::selector_parser::RestyleDamage::RELAYOUT);
+        }
+    }
+    resolve(doc);
+    let still = stale_text(doc);
+    STUCK_TEXT.with_borrow_mut(|stuck| {
+        if stuck.len() > 10_000 {
+            stuck.clear();
+        }
+        stuck.extend(still);
+    });
 }
 
 /// Taffy places an absolutely positioned box against its parent; CSS places it against its
@@ -1491,6 +1646,43 @@ mod submit_tests {
             }
             assert_eq!(got, Some(format!("{action}?q=x")));
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_fix_tests {
+    use super::*;
+
+    #[test]
+    fn clips_that_hide_everything() {
+        assert!(clips_all("inset(50%)", 48.0, 16.0));
+        assert!(clips_all("inset(0px 100% 100% 0px)", 48.0, 16.0));
+        assert!(clips_all("inset(8px 0px)", 48.0, 16.0));
+        assert!(clips_all("rect(0px, 0px, 0px, 0px)", 48.0, 16.0));
+        assert!(clips_all("rect(1px 1px 1px 1px)", 48.0, 16.0));
+        assert!(!clips_all("inset(10%)", 48.0, 16.0));
+        assert!(!clips_all("inset(0px round 4px)", 48.0, 16.0));
+        assert!(!clips_all("none", 48.0, 16.0));
+        assert!(!clips_all("auto", 48.0, 16.0));
+        assert!(!clips_all("rect(0px, 20px, 10px, 0px)", 48.0, 16.0));
+        assert!(!clips_all("rect(auto, auto, auto, auto)", 48.0, 16.0));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn text_for_screen_readers_only_stays_out_of_sight() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let jar = crate::profile::Profile::ephemeral().cookie_jar("default").unwrap();
+        let cache = Arc::new(crate::cache::HttpCache::disabled());
+        let http = crate::net::client(jar, cache, Arc::new(crate::blocker::Blocker::disabled())).unwrap();
+        let engine = Engine::new(http, tx);
+        let html = r#"<p>before<span style="position:absolute; overflow:hidden; white-space:nowrap; clip-path:inset(50%)">secret</span> after</p>
+            <p>more<span style="position:absolute; overflow:hidden; clip:rect(0 0 0 0)">hidden</span> text</p>
+            <div style="position:relative; height:32px"><span style="position:absolute; overflow:hidden; clip-path:inset(1px)">shown</span></div>"#;
+        let mut page = engine.page(html, &Url::parse("https://lineal.test/").unwrap(), 40, 10);
+        let text = page.paint().text();
+        assert!(text.contains("before after") && text.contains("more text"), "{text:?}");
+        assert!(!text.contains("secret") && !text.contains("hidden"), "{text:?}");
+        assert!(text.contains("shown"), "a clip that leaves something is not a hiding place: {text:?}");
     }
 }
 
