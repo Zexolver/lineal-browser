@@ -114,6 +114,8 @@ pub struct App {
     /// Link under the mouse pointer or focused, shown at the bottom like Firefox does.
     pub hover: Option<Url>,
     pub quit: bool,
+    /// Asked "Quit Lineal?" and waiting for the answer (the next key).
+    pub confirm_quit: bool,
     /// Text to put on the system clipboard (the terminal does it; see `lib.rs`).
     pub clipboard: Option<String>,
     /// Content area on screen: x, y, columns, rows.
@@ -152,6 +154,7 @@ impl App {
             message: None,
             hover: None,
             quit: false,
+            confirm_quit: false,
             clipboard: None,
             viewport: (0, 0, 80, 24),
             toolbar: Toolbar::default(),
@@ -366,7 +369,7 @@ impl App {
     /// Closes tab `i`; closing the last one quits, as closing a browser's last tab does.
     pub fn close_tab(&mut self, i: usize) {
         if self.tabs.len() <= 1 {
-            self.quit = true;
+            self.ask_quit();
             return;
         }
         if i == self.current {
@@ -757,12 +760,31 @@ impl App {
         }
     }
 
+    /// Quitting by a key asks first (Ctrl+C is easy to press by accident); asked again, it quits.
+    fn ask_quit(&mut self) {
+        if self.confirm_quit {
+            self.quit = true;
+        } else {
+            self.confirm_quit = true;
+            self.dirty = true;
+        }
+    }
+
     fn on_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // The answer to "Quit Lineal?": y, Enter, or the quitting key again; anything else stays.
+        if std::mem::take(&mut self.confirm_quit) {
+            self.dirty = true;
+            let again = ctrl && matches!(key.code, KeyCode::Char('c' | 'q' | 'w'));
+            if again || matches!(key.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter) {
+                self.quit = true;
+            }
+            return;
+        }
         // Browser-wide shortcuts work everywhere.
         match key.code {
-            KeyCode::Char('q') if ctrl => return self.quit = true,
+            KeyCode::Char('q') if ctrl => return self.ask_quit(),
             KeyCode::Char('l') if ctrl => return self.edit_address(),
             KeyCode::Char('d') if alt => return self.edit_address(),
             KeyCode::F(6) => return self.edit_address(),
@@ -801,7 +823,7 @@ impl App {
         }
         let Some(page) = &mut self.page else {
             if key.code == KeyCode::Char('c') && ctrl {
-                self.quit = true;
+                self.ask_quit();
             }
             return;
         };
@@ -837,7 +859,7 @@ impl App {
         let rows = self.viewport.3 as f64;
         let moves_focus = matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
         match key.code {
-            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('c') if ctrl => self.ask_quit(),
             KeyCode::Tab => {
                 page.focus_next(true);
             }
@@ -984,6 +1006,32 @@ mod tests {
         assert_eq!(r(""), "about:home");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn quitting_by_a_key_asks_first() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = crate::net::client(
+            crate::profile::Profile::ephemeral().cookie_jar("default").unwrap(),
+            std::sync::Arc::new(crate::cache::HttpCache::disabled()),
+            std::sync::Arc::new(crate::blocker::Blocker::disabled()),
+        )
+        .unwrap();
+        let mut app = App::new(client, tx, pages::DEFAULT_SEARCH.to_owned(), None);
+        let ctrl_c = || Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let key = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        app.on_event(ctrl_c());
+        assert!(app.confirm_quit && !app.quit, "Ctrl+C asks");
+        app.on_event(key('n'));
+        assert!(!app.confirm_quit && !app.quit, "another key stays");
+        app.on_event(ctrl_c());
+        app.on_event(key('y'));
+        assert!(app.quit, "y quits");
+        app.quit = false;
+        app.on_event(ctrl_c());
+        app.on_event(ctrl_c());
+        assert!(app.quit, "Ctrl+C twice quits");
+    }
+
     /// Tabs keep their own address and history, background loads land in their own tab, and
     /// closing tabs moves to a neighbour (and the last one quits).
     #[tokio::test(flavor = "current_thread")]
@@ -1022,6 +1070,8 @@ mod tests {
         assert_eq!(app.current, 0);
         assert_eq!(app.url.as_str(), "about:blank");
         assert!(!app.quit);
+        app.close_tab(0);
+        assert!(app.confirm_quit && !app.quit, "closing the last tab asks first");
         app.close_tab(0);
         assert!(app.quit);
     }

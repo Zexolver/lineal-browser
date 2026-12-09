@@ -246,6 +246,16 @@ fn draw_scrollbar(buf: &mut Buffer, app: &App, area: Rect) {
 
 /// Firefox shows link targets and short messages in a popup at the bottom-left.
 fn draw_status(buf: &mut Buffer, app: &App, area: Rect) {
+    if app.confirm_quit {
+        let text = " Quit Lineal?  y or Enter: quit · any other key: stay ";
+        buf.set_string(
+            area.x,
+            area.bottom() - 1,
+            truncate(text, area.width as usize),
+            style([255, 255, 255], [180, 30, 50]),
+        );
+        return;
+    }
     let text = match &app.message {
         Some((m, at)) if at.elapsed() < MESSAGE_TIME => m.clone(),
         _ => match (&app.hover, &app.loading) {

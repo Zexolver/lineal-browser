@@ -15,7 +15,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("F5, Ctrl-R", "Reload"),
     ("Esc", "Stop loading, leave a text field"),
     ("F1", "This help"),
-    ("Ctrl-Q, Ctrl-C", "Quit"),
+    ("Ctrl-Q, Ctrl-C", "Quit (asks first: y or Enter to quit)"),
 ];
 
 const STYLE: &str = r#"
