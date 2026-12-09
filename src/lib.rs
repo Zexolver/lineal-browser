@@ -16,6 +16,7 @@ mod pages;
 mod paint;
 mod profile;
 mod script;
+mod storage;
 mod ui;
 mod wasm;
 mod websocket;
@@ -262,7 +263,9 @@ async fn run(
     if blocking {
         start_blocking(blocker.clone());
     }
-    let client = net::client(jar.clone(), cache, blocker).map_err(io::Error::other)?;
+    let mut client = net::client(jar.clone(), cache, blocker).map_err(io::Error::other)?;
+    client.storage = profile.web_storage(container).map_err(io::Error::other)?;
+    let storage = client.storage.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
     // ratatui's hook (installed by `init`) restores the screen, then runs this one.
     let previous = std::panic::take_hook();
@@ -319,6 +322,7 @@ async fn run(
             }
             _ = save_tick.tick() => {
                 let _ = jar.save();
+                let _ = storage.save();
             }
             _ = tick.tick(), if app.loading.is_some() || app.message.is_some() => {
                 if app.message.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
@@ -332,6 +336,7 @@ async fn run(
         }
     };
     let _ = jar.save();
+    let _ = storage.save();
     let _ = crossterm::execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
     result
@@ -398,7 +403,8 @@ async fn dump(
             }
         }
     }
-    let client = net::client(jar.clone(), cache, blocker.clone()).map_err(|e| e.to_string())?;
+    let mut client = net::client(jar.clone(), cache, blocker.clone()).map_err(|e| e.to_string())?;
+    client.storage = profile.web_storage(container)?;
     let cols = width.or_else(|| crossterm::terminal::size().ok().map(|(w, _)| w as usize)).unwrap_or(100);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let engine = engine::Engine::new(client.clone(), tx).with_js(js, true);
@@ -462,6 +468,9 @@ async fn dump(
     if blocker.blocked() > 0 {
         eprintln!("lineal: blocked {} ad/tracker request(s)", blocker.blocked());
     }
+    // What the page's scripts kept (cookies they set, `localStorage`).
+    let _ = jar.save();
+    let _ = client.storage.save();
     let grid = page.paint_full(5000);
     let text = match output {
         Output::Html => grid_html(&grid),

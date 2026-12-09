@@ -1813,21 +1813,31 @@
     rangeCount: 0, isCollapsed: true, anchorNode: null, focusNode: null, type: "None",
     getRangeAt() { return document.createRange(); }, removeAllRanges() {}, addRange() {}, collapse() {}, toString() { return ""; }, empty() {}, selectAllChildren() {},
   };
-  const makeStorage = () => {
-    const data = new Map();
+  // `localStorage` (kept by Rust per site and container, read once into a Map here) and
+  // `sessionStorage` (this page's alone).
+  const makeStorage = (kept) => {
+    let data = null;
+    const items = () => data || (data = new Map(kept ? JSON.parse(host(OP.STORAGE_ITEMS)) : []));
+    const set = (k, v) => {
+      k = String(k); v = String(v);
+      if (kept) { try { host(OP.STORAGE_SET, k, v); } catch (e) { throw new DOMException(e.message, "QuotaExceededError"); } }
+      items().set(k, v);
+    };
+    const remove = (k) => { k = String(k); if (kept) host(OP.STORAGE_REMOVE, k); items().delete(k); };
     const api = {
-      getItem(k) { k = String(k); return data.has(k) ? data.get(k) : null; },
-      setItem(k, v) { data.set(String(k), String(v)); },
-      removeItem(k) { data.delete(String(k)); },
-      clear() { data.clear(); },
-      key(i) { return Array.from(data.keys())[i] || null; },
+      getItem(k) { k = String(k); return items().has(k) ? items().get(k) : null; },
+      setItem: set,
+      removeItem: remove,
+      clear() { if (kept) host(OP.STORAGE_CLEAR); items().clear(); },
+      key(i) { return Array.from(items().keys())[i] ?? null; },
     };
     return new Proxy(api, {
-      get(t, k) { if (k === "length") return data.size; if (k in t) return t[k]; return typeof k === "string" && data.has(k) ? data.get(k) : undefined; },
-      set(t, k, v) { data.set(String(k), String(v)); return true; },
-      deleteProperty(t, k) { data.delete(String(k)); return true; },
-      ownKeys() { return Array.from(data.keys()); },
-      getOwnPropertyDescriptor(t, k) { return data.has(k) ? { value: data.get(k), writable: true, enumerable: true, configurable: true } : undefined; },
+      get(t, k) { if (k === "length") return items().size; if (k in t) return t[k]; return typeof k === "string" && items().has(k) ? items().get(k) : undefined; },
+      set(t, k, v) { set(k, v); return true; },
+      deleteProperty(t, k) { remove(k); return true; },
+      has(t, k) { return k in t || (typeof k === "string" && items().has(k)); },
+      ownKeys() { return Array.from(items().keys()); },
+      getOwnPropertyDescriptor(t, k) { return items().has(k) ? { value: items().get(k), writable: true, enumerable: true, configurable: true } : undefined; },
     });
   };
   class Observer { constructor(cb) { this._cb = cb; } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
@@ -3162,7 +3172,7 @@
     try { Object.setPrototypeOf(global, windowProto); } catch (e) {
       for (const k of ["addEventListener", "removeEventListener", "dispatchEvent"]) define(global, { [k]: EventTarget.prototype[k] });
     }
-    const local = makeStorage(), session = makeStorage();
+    const local = makeStorage(true), session = makeStorage(false);
     const getters = {
       innerWidth: () => viewport()[0], innerHeight: () => viewport()[1], outerWidth: () => viewport()[0], outerHeight: () => viewport()[1],
       scrollX: () => viewport()[2], scrollY: () => viewport()[3], pageXOffset: () => viewport()[2], pageYOffset: () => viewport()[3],

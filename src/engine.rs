@@ -997,6 +997,10 @@ impl crate::script::Fetcher for ScriptNet {
         }
     }
 
+    fn storage(&self) -> Option<Arc<crate::storage::WebStorage>> {
+        Some(self.net.client.storage.clone())
+    }
+
     fn events(&self) -> Option<Box<dyn Fn(crate::script::ScriptEvent) + Send>> {
         let (tx, page) = (self.tx.clone(), self.page);
         Some(Box::new(move |event| {

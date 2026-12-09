@@ -81,6 +81,14 @@ impl Profile {
         Ok(Arc::new(HttpCache::open(dir.join("cache"))))
     }
 
+    /// The container's `localStorage` (in memory only in private mode).
+    pub fn web_storage(&self, container: &str) -> Result<Arc<crate::storage::WebStorage>, String> {
+        Ok(Arc::new(match self.container_dir(container)? {
+            Some(dir) => crate::storage::WebStorage::open(dir.join("storage")),
+            None => crate::storage::WebStorage::memory(),
+        }))
+    }
+
     /// The folder holding one container's data (created on first use); `None` when ephemeral.
     fn container_dir(&self, container: &str) -> Result<Option<PathBuf>, String> {
         if !valid_name(container) {
@@ -196,7 +204,7 @@ impl reqwest::cookie::CookieStore for Jar {
     }
 }
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -207,7 +215,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Cookie files hold login sessions, so on Unix only the owner may read them.
-fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]

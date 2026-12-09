@@ -182,6 +182,13 @@ host_ops! {
     DIGEST = 12,
     /// `(hash, password bytes, salt bytes, iterations, length) -> key bytes`: PBKDF2 with HMAC.
     PBKDF2 = 13,
+    /// `() -> "[[key, value], ...]"`: the page's site's `localStorage`.
+    STORAGE_ITEMS = 15,
+    /// `(key, value)`: throws when the site's storage is full.
+    STORAGE_SET = 16,
+    /// `(key)`
+    STORAGE_REMOVE = 17,
+    STORAGE_CLEAR = 18,
 
     /// `(url, source | null, is module) -> id`: starts a worker. With no source, the script at
     /// `url` is fetched. `__lineal.workerEvent(id, kind, data)` is called with what it says.

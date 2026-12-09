@@ -49,6 +49,8 @@ pub struct Http {
     pub jar: Arc<Jar>,
     pub cache: Arc<HttpCache>,
     pub blocker: Arc<Blocker>,
+    /// The container's `localStorage` (in memory unless set to the profile's).
+    pub storage: Arc<crate::storage::WebStorage>,
 }
 
 /// A fetched text document.
@@ -95,7 +97,8 @@ pub fn client(jar: Arc<Jar>, cache: Arc<HttpCache>, blocker: Arc<Blocker>) -> re
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .build()?;
-    Ok(Http { client, anonymous, jar, cache, blocker })
+    let storage = Arc::new(crate::storage::WebStorage::memory());
+    Ok(Http { client, anonymous, jar, cache, blocker, storage })
 }
 
 /// A bare client for Lineal's own downloads (filter lists): no cookies, no cache, no blocking.

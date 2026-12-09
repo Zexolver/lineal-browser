@@ -546,6 +546,29 @@ impl js::Host for PageHost<'_> {
                 self.state.fetcher.set_cookie(&self.state.url, str_arg(args, 0)?);
                 Value::Undefined
             }
+            op::STORAGE_ITEMS..=op::STORAGE_CLEAR => {
+                let Some(storage) = self.state.fetcher.storage() else {
+                    return Ok(if op == op::STORAGE_ITEMS { Value::Str("[]".into()) } else { Value::Undefined });
+                };
+                let origin = self.state.url.origin().ascii_serialization();
+                match op {
+                    op::STORAGE_ITEMS => {
+                        Value::Str(serde_json::to_string(&storage.items(&origin)).unwrap_or_else(|_| "[]".into()))
+                    }
+                    op::STORAGE_SET => {
+                        storage.set(&origin, str_arg(args, 0)?, str_arg(args, 1)?)?;
+                        Value::Undefined
+                    }
+                    op::STORAGE_REMOVE => {
+                        storage.remove(&origin, str_arg(args, 0)?);
+                        Value::Undefined
+                    }
+                    _ => {
+                        storage.clear(&origin);
+                        Value::Undefined
+                    }
+                }
+            }
             op::HISTORY_GO => {
                 let delta = args.first().and_then(Value::num).unwrap_or(0.0) as isize;
                 let done = args.get(1).is_some_and(Value::truthy);
@@ -833,6 +856,11 @@ pub trait Fetcher {
 
     /// Something for socket `id` to do. Ignored if it is closed.
     fn socket_send(&self, _id: u64, _command: SocketCommand) {}
+
+    /// The container's `localStorage`, if pages here have one that outlasts them.
+    fn storage(&self) -> Option<std::sync::Arc<crate::storage::WebStorage>> {
+        None
+    }
 
     /// A way to hand this page's scripts an event from another thread (its workers use it).
     /// `None` if nothing here listens for such events.

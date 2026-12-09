@@ -295,6 +295,11 @@ section("window", () => {
   eq("storage", [localStorage.getItem("k"), localStorage.k, localStorage.length, localStorage.getItem("none"), sessionStorage.getItem("x"), Object.keys(localStorage)], ["5", "5", 1, null, "y", ["k"]]);
   localStorage.removeItem("k");
   eq("storage removed", localStorage.length, 0);
+  localStorage.a = "1"; localStorage.setItem("b", "2"); localStorage.setItem("a", "3");
+  // (The 5 MiB limit per site is checked in storage.rs: a string that size is too much for some engines.)
+  eq("storage order and separation", [localStorage.key(0), localStorage.key(1), localStorage.a, "b" in localStorage, sessionStorage.getItem("a")], ["a", "b", "3", true, null]);
+  localStorage.clear();
+  eq("storage cleared", [localStorage.length, localStorage.key(0)], [0, null]);
   eq("measure", [typeof $("root").getBoundingClientRect().width, $("root").getBoundingClientRect().width > 0, typeof $("root").offsetHeight], ["number", true, "number"]);
   eq("performance", [typeof performance.now(), performance.now() >= 0], ["number", true]);
   performance.clearResourceTimings();
