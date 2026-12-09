@@ -1102,6 +1102,128 @@
   // The page tree has no fragment nodes, so a fragment is a detached holder element underneath.
   const FRAGMENT = "lineal-fragment";
   const unfragment = (node) => (node && node._name === FRAGMENT && node._owner ? node._owner : node);
+  // A range: the part of a tree between two points, each a node and an offset into it (a
+  // position in its text, or among its children). What lies between can be taken out, copied or
+  // deleted. Ranges here do not follow later changes to the tree.
+  const isText = (node) => node.nodeType === 3 || node.nodeType === 8;
+  const lengthOf = (node) => (isText(node) ? node.data.length : node.childNodes.length);
+  const indexOf = (node) => { let i = 0; for (let n = node.previousSibling; n; n = n.previousSibling) i++; return i; };
+  const holds = (ancestor, node) => { for (let n = node; n; n = n.parentNode) if (n === ancestor) return true; return false; };
+  // -1, 0 or 1: whether the point (a, ao) is before, at or after (b, bo).
+  const comparePoints = (a, ao, b, bo) => {
+    if (a === b) return Math.sign(ao - bo);
+    if (holds(b, a)) return -comparePoints(b, bo, a, ao);
+    if (holds(a, b)) { let child = b; while (child.parentNode !== a) child = child.parentNode; return indexOf(child) < ao ? 1 : -1; }
+    return a.compareDocumentPosition(b) & 4 ? -1 : 1;
+  };
+  class Range {
+    constructor() { this.startContainer = this.endContainer = document; this.startOffset = this.endOffset = 0; }
+    get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
+    get commonAncestorContainer() { let n = this.startContainer; while (n && !holds(n, this.endContainer)) n = n.parentNode; return n; }
+    _point(node, offset) {
+      if (!(node instanceof Node)) throw new TypeError("A range's boundary must be a node");
+      if (offset < 0 || offset > lengthOf(node)) throw new DOMException("The offset is outside the node", "IndexSizeError");
+    }
+    setStart(node, offset) {
+      offset = offset >>> 0; this._point(node, offset);
+      if (comparePoints(node, offset, this.endContainer, this.endOffset) > 0 || !holds(this._root(), node)) { this.endContainer = node; this.endOffset = offset; }
+      this.startContainer = node; this.startOffset = offset;
+    }
+    setEnd(node, offset) {
+      offset = offset >>> 0; this._point(node, offset);
+      if (comparePoints(node, offset, this.startContainer, this.startOffset) < 0 || !holds(this._root(), node)) { this.startContainer = node; this.startOffset = offset; }
+      this.endContainer = node; this.endOffset = offset;
+    }
+    _root() { let n = this.startContainer; while (n.parentNode) n = n.parentNode; return n; }
+    _parent(node) { if (!node.parentNode) throw new DOMException("The node has no parent", "InvalidNodeTypeError"); return node.parentNode; }
+    setStartBefore(node) { this.setStart(this._parent(node), indexOf(node)); }
+    setStartAfter(node) { this.setStart(this._parent(node), indexOf(node) + 1); }
+    setEndBefore(node) { this.setEnd(this._parent(node), indexOf(node)); }
+    setEndAfter(node) { this.setEnd(this._parent(node), indexOf(node) + 1); }
+    collapse(toStart) {
+      if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; }
+      else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; }
+    }
+    selectNode(node) { const parent = this._parent(node), i = indexOf(node); this.startContainer = this.endContainer = parent; this.startOffset = i; this.endOffset = i + 1; }
+    selectNodeContents(node) { this.startContainer = this.endContainer = node; this.startOffset = 0; this.endOffset = lengthOf(node); }
+    cloneRange() { const r = new Range(); r.startContainer = this.startContainer; r.startOffset = this.startOffset; r.endContainer = this.endContainer; r.endOffset = this.endOffset; return r; }
+    detach() {}
+    // What the range holds, as a fragment: taken out of the tree ("extract"), copied ("clone"),
+    // or just removed ("delete", which gives nothing back).
+    _contents(how) {
+      const out = how === "delete" ? null : new DocumentFragment();
+      if (this.collapsed) return out;
+      const sc = this.startContainer, so = this.startOffset, ec = this.endContainer, eo = this.endOffset;
+      const partOf = (node, from, to) => { const copy = node.cloneNode(false); copy.data = node.data.slice(from, to); return copy; };
+      if (sc === ec && isText(sc)) {
+        if (out) out.appendChild(partOf(sc, so, eo));
+        if (how !== "clone") sc.data = sc.data.slice(0, so) + sc.data.slice(eo);
+        if (how !== "clone") this.collapse(true);
+        return out;
+      }
+      const common = this.commonAncestorContainer;
+      const childToward = (node) => { let n = node; while (n.parentNode !== common) n = n.parentNode; return n; };
+      // The children of the common ancestor the range cuts into at its start and end, and those wholly inside it.
+      const first = holds(sc, ec) ? null : childToward(sc), last = holds(ec, sc) ? null : childToward(ec);
+      const children = Array.from(common.childNodes);
+      const from = first ? children.indexOf(first) + 1 : sc === common ? so : 0, to = last ? children.indexOf(last) : ec === common ? eo : children.length;
+      const inside = children.slice(from, to);
+      // Where the range ends up once its contents are gone.
+      let at = [sc, so];
+      if (!holds(sc, ec)) { let ref = sc; while (ref.parentNode && !holds(ref.parentNode, ec)) ref = ref.parentNode; at = [ref.parentNode, indexOf(ref) + 1]; }
+      const sub = (a, ao, b, bo) => { const r = new Range(); r.startContainer = a; r.startOffset = ao; r.endContainer = b; r.endOffset = bo; return r._contents(how); };
+      if (first && first === sc && isText(sc)) {
+        if (out) out.appendChild(partOf(sc, so));
+        if (how !== "clone") sc.data = sc.data.slice(0, so);
+      } else if (first) {
+        const inner = sub(sc, so, first, lengthOf(first));
+        if (out) { const copy = first.cloneNode(false); copy.appendChild(inner); out.appendChild(copy); }
+      }
+      for (const child of inside) {
+        if (how === "clone") out.appendChild(child.cloneNode(true));
+        else if (how === "extract") out.appendChild(child);
+        else child.parentNode.removeChild(child);
+      }
+      if (last && last === ec && isText(ec)) {
+        if (out) out.appendChild(partOf(ec, 0, eo));
+        if (how !== "clone") ec.data = ec.data.slice(eo);
+      } else if (last) {
+        const inner = sub(last, 0, ec, eo);
+        if (out) { const copy = last.cloneNode(false); copy.appendChild(inner); out.appendChild(copy); }
+      }
+      if (how !== "clone") { this.startContainer = this.endContainer = at[0]; this.startOffset = this.endOffset = at[1]; }
+      return out;
+    }
+    extractContents() { return this._contents("extract"); }
+    cloneContents() { return this._contents("clone"); }
+    deleteContents() { this._contents("delete"); }
+    insertNode(node) {
+      const sc = this.startContainer;
+      if (isText(sc)) { const parent = this._parent(sc); parent.insertBefore(node, sc.nodeType === 3 ? sc.splitText(this.startOffset) : sc); }
+      else sc.insertBefore(node, sc.childNodes[this.startOffset] || null);
+      if (this.collapsed) this.setEnd(node.parentNode, indexOf(node) + 1);
+    }
+    surroundContents(parent) { const inner = this.extractContents(); this.insertNode(parent); parent.appendChild(inner); this.selectNode(parent); }
+    toString() { return this.collapsed ? "" : this.cloneContents().textContent; }
+    compareBoundaryPoints(how, other) {
+      const mine = how === 0 || how === 3 ? [this.startContainer, this.startOffset] : [this.endContainer, this.endOffset];
+      const theirs = how === 0 || how === 1 ? [other.startContainer, other.startOffset] : [other.endContainer, other.endOffset];
+      return comparePoints(mine[0], mine[1], theirs[0], theirs[1]);
+    }
+    comparePoint(node, offset) { return comparePoints(node, offset, this.startContainer, this.startOffset) < 0 ? -1 : comparePoints(node, offset, this.endContainer, this.endOffset) > 0 ? 1 : 0; }
+    isPointInRange(node, offset) { return holds(this._root(), node) && this.comparePoint(node, offset) === 0; }
+    intersectsNode(node) {
+      if (!node.parentNode) return holds(node, this.startContainer);
+      const parent = node.parentNode, i = indexOf(node);
+      return comparePoints(parent, i, this.endContainer, this.endOffset) < 0 && comparePoints(parent, i + 1, this.startContainer, this.startOffset) > 0;
+    }
+    // Measured as the element the range lies in: closer is not known here.
+    getBoundingClientRect() { let n = this.commonAncestorContainer; while (n && n.nodeType !== 1) n = n.parentNode; return n ? n.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }; }
+    getClientRects() { return this.collapsed ? [] : [this.getBoundingClientRect()]; }
+    createContextualFragment(html) { const holder = document.createElement("div"); holder.innerHTML = html; const out = new DocumentFragment(); for (const n of Array.from(holder.childNodes)) out.appendChild(n); return out; }
+  }
+  Object.assign(Range, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
+  Object.assign(Range.prototype, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
   // Walking a tree while passing over the nodes a filter doesn't want (`document.createTreeWalker`
   // and `createNodeIterator`). A filter answers 1 to accept a node, 2 to reject it with all that
   // is inside it, 3 to skip just the node.
@@ -1470,16 +1592,7 @@
       if (cls === CustomEvent) ev.initCustomEvent = function (t, b, c, d) { this.initEvent(t, b, c); this.detail = d; };
       return ev;
     }
-    createRange() {
-      const range = {
-        collapsed: true, startContainer: this, endContainer: this, startOffset: 0, endOffset: 0, commonAncestorContainer: this,
-        setStart() {}, setEnd() {}, setStartBefore() {}, setEndAfter() {}, selectNode() {}, selectNodeContents() {}, collapse() {}, detach() {},
-        getBoundingClientRect() { return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }; }, getClientRects() { return []; },
-        cloneRange() { return range; }, deleteContents() {}, toString() { return ""; },
-        createContextualFragment(html) { const t = document.createElement("template"); const d = document.createElement("div"); d.innerHTML = html; const f = document.createDocumentFragment(); for (const n of Array.from(d.childNodes)) f.appendChild(n); return f; },
-      };
-      return range;
-    }
+    createRange() { return new Range(); }
     createTreeWalker(root, whatToShow, filter) { return new TreeWalker(root, whatToShow, filter); }
     createNodeIterator(root, whatToShow, filter) { return new NodeIterator(root, whatToShow, filter); }
     getElementById(id) { return wrap(host(OP.BY_ID, String(id))); }
@@ -2048,12 +2161,43 @@
     supports() { return false; },
     escape(s) { return String(s).replace(/[^a-zA-Z0-9_ -￿-]/g, (c) => "\\" + (/[0-9a-zA-Z]/.test(c) ? c.charCodeAt(0).toString(16) + " " : c)).replace(/^-?\d/, (c) => "\\3" + c.slice(-1) + " "); },
   };
+  // `performance`: the clock, and the marks and measures scripts set against it (User Timing).
+  // Nothing is recorded about resources or navigation.
+  const timings = []; // marks and measures, oldest first
+  const timed = (name, entryType, startTime, duration, detail) => {
+    const entry = { name: String(name), entryType, startTime, duration, detail: detail === undefined ? null : detail, toJSON() { return { name: this.name, entryType, startTime, duration }; } };
+    timings.push(entry);
+    if (timings.length > 1000) timings.splice(0, 200); // scripts that never clear theirs must not pile them up
+    return entry;
+  };
+  const markTime = (at) => {
+    if (typeof at === "number") return at;
+    for (let i = timings.length - 1; i >= 0; i--) if (timings[i].entryType === "mark" && timings[i].name === at) return timings[i].startTime;
+    throw new DOMException("There is no mark named '" + at + "'", "SyntaxError");
+  };
+  const clearTimings = (entryType, name) => {
+    for (let i = timings.length - 1; i >= 0; i--) if (timings[i].entryType === entryType && (name === undefined || timings[i].name === String(name))) timings.splice(i, 1);
+  };
   const performance = {
     timeOrigin: Date.now() - host(OP.NOW),
     now() { return host(OP.NOW); },
-    mark() { return {}; }, measure() { return {}; }, clearMarks() {}, clearMeasures() {},
-    getEntries() { return []; }, getEntriesByName() { return []; }, getEntriesByType() { return []; },
+    mark(name, options) { return timed(name, "mark", options && typeof options.startTime === "number" ? options.startTime : host(OP.NOW), 0, options && options.detail); },
+    measure(name, start, end) {
+      const o = start !== null && typeof start === "object" ? start : { start, end };
+      const now = host(OP.NOW);
+      let from = o.start === undefined || o.start === null ? undefined : markTime(o.start), to = o.end === undefined || o.end === null ? undefined : markTime(o.end);
+      if (typeof o.duration === "number") { if (from === undefined && to !== undefined) from = to - o.duration; else if (to === undefined) to = (from === undefined ? 0 : from) + o.duration; }
+      if (from === undefined) from = 0;
+      if (to === undefined) to = now;
+      return timed(name, "measure", from, to - from, o.detail);
+    },
+    clearMarks(name) { clearTimings("mark", name); }, clearMeasures(name) { clearTimings("measure", name); },
+    clearResourceTimings() {}, setResourceTimingBufferSize() {},
+    getEntries() { return timings.slice(); },
+    getEntriesByName(name, type) { return timings.filter((e) => e.name === String(name) && (type === undefined || e.entryType === type)); },
+    getEntriesByType(type) { return timings.filter((e) => e.entryType === type); },
     timing: { navigationStart: Date.now() - host(OP.NOW) }, navigation: { type: 0 },
+    toJSON() { return { timeOrigin: this.timeOrigin }; },
   };
   const utf8Encode = (s) => {
     s = String(s === undefined ? "" : s);
@@ -2762,7 +2906,7 @@
       IntersectionObserver, ResizeObserver,
       PerformanceObserver: Object.assign(class PerformanceObserver extends Observer {}, { supportedEntryTypes: [] }),
       Node, CharacterData, Text, Comment, Element, HTMLElement, SVGElement, HTMLUnknownElement, DocumentFragment, Document, HTMLDocument: Document,
-      NodeList, HTMLCollection, DOMTokenList, Attr, TreeWalker, NodeIterator, ShadowRoot, CSSStyleSheet, Notification, Image, Audio, DOMParser, XMLSerializer,
+      NodeList, HTMLCollection, DOMTokenList, Attr, TreeWalker, NodeIterator, Range, ShadowRoot, CSSStyleSheet, Notification, Image, Audio, DOMParser, XMLSerializer,
       Window: function Window() { throw new TypeError("Illegal constructor"); },
       NodeFilter: { SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     }, everywhere, exported));

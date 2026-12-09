@@ -33,6 +33,26 @@ section("tree", () => {
   eq("contains", [root.contains($("s1")), $("s1").contains(root), root.contains(root), document.contains(root)], [true, false, true, true]);
   eq("document parts", [document.documentElement.tagName, document.head.tagName, document.body.tagName, document.title], ["HTML", "HEAD", "BODY", "DOM checks"]);
   eq("isConnected", [root.isConnected, document.createElement("p").isConnected], [true, false]);
+  // Ranges: what lies between two points of a tree, copied, taken out and deleted.
+  const text3 = "<p>one <b>two</b> three</p><p>four</p><p>five <i>six</i></p>";
+  const ranged = document.createElement("div"); ranged.innerHTML = text3;
+  const whole = document.createRange(); whole.selectNodeContents(ranged);
+  eq("selectNodeContents", [whole.startContainer === ranged, whole.startOffset, whole.endOffset, whole.collapsed, whole.toString()], [true, 0, 3, false, "one two threefourfive six"]);
+  const across = new Range(); across.setStart(ranged.firstChild.firstChild, 4); across.setEnd(ranged.lastChild.lastChild.firstChild, 2);
+  eq("a range across elements", [across.toString(), across.commonAncestorContainer === ranged, across.collapsed], ["two threefourfive si", true, false]);
+  const into = document.createElement("div"); into.appendChild(across.cloneContents());
+  eq("cloneContents", [into.innerHTML, ranged.innerHTML === text3], ["<p><b>two</b> three</p><p>four</p><p>five <i>si</i></p>", true]);
+  into.innerHTML = ""; into.appendChild(across.extractContents());
+  eq("extractContents", [into.innerHTML, ranged.innerHTML, across.collapsed, across.startContainer === ranged, across.startOffset], ["<p><b>two</b> three</p><p>four</p><p>five <i>si</i></p>", "<p>one </p><p><i>x</i></p>", true, true, 1]);
+  whole.selectNodeContents(ranged); whole.deleteContents();
+  eq("deleteContents", [ranged.childNodes.length, whole.collapsed], [0, true]);
+  ranged.textContent = "abcdef";
+  const part = document.createRange(); part.setStart(ranged.firstChild, 2); part.setEnd(ranged.firstChild, 4);
+  const marked = document.createElement("mark"); part.surroundContents(marked);
+  eq("surroundContents", [ranged.innerHTML, part.toString(), part.comparePoint(ranged, 0), part.comparePoint(ranged, 3), part.intersectsNode(marked), part.intersectsNode(ranged.lastChild), part.isPointInRange(marked.firstChild, 1)],
+    ["ab<mark>cd</mark>ef", "cd", -1, 1, true, false, true]);
+  part.setStart(ranged.lastChild, 1);
+  eq("a start after the end collapses the range there", [part.collapsed, part.endContainer.data, part.endOffset], [true, "ef", 1]);
   // Walking a tree, with and without a filter.
   const tree = document.createElement("div"); tree.innerHTML = '<p id="w1">a<b id="w2">b</b></p><!--c--><i id="w3">c</i>tail';
   const walk = (what, filter) => { const w = document.createTreeWalker(tree, what, filter), out = []; for (let n = w.nextNode(); n; n = w.nextNode()) out.push(n.id || n.data); return out; };
@@ -277,6 +297,14 @@ section("window", () => {
   eq("storage removed", localStorage.length, 0);
   eq("measure", [typeof $("root").getBoundingClientRect().width, $("root").getBoundingClientRect().width > 0, typeof $("root").offsetHeight], ["number", true, "number"]);
   eq("performance", [typeof performance.now(), performance.now() >= 0], ["number", true]);
+  performance.clearResourceTimings();
+  const mark = performance.mark("began", { startTime: 5, detail: "d" }); performance.mark("ended", { startTime: 12 });
+  const span = performance.measure("took", "began", "ended"), open = performance.measure("so far", { start: "began" });
+  eq("marks and measures", [mark.entryType, mark.startTime, mark.detail, span.duration, span.startTime, open.duration >= -5, performance.getEntriesByName("took")[0] === span,
+    performance.getEntriesByType("mark").length, performance.getEntriesByName("began", "measure").length], ["mark", 5, "d", 7, 5, true, true, 2, 0]);
+  performance.clearMarks("began"); performance.clearMeasures();
+  let unknown = ""; try { performance.measure("x", "began"); } catch (e) { unknown = e.name; }
+  eq("cleared marks and measures", [performance.getEntriesByType("mark").map((m) => m.name), performance.getEntriesByType("measure").length, unknown], [["ended"], 0, "SyntaxError"]);
   eq("readyState in script", document.readyState, "loading");
   eq("currentScript", document.currentScript && document.currentScript.tagName, "SCRIPT");
 });
