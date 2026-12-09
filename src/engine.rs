@@ -201,6 +201,7 @@ impl Engine {
             doc,
             painter: Painter::default(),
             map: RowMap::default(),
+            pointer_cell: None,
             cols,
             rows,
             script,
@@ -237,6 +238,8 @@ pub struct Page {
     painter: Painter,
     /// Row layout of the last paint, to turn screen rows back into page positions.
     map: RowMap,
+    /// Where the mouse was last seen, as a cell.
+    pointer_cell: Option<(usize, usize)>,
     cols: usize,
     rows: usize,
     /// The page's JavaScript world, when this build runs scripts.
@@ -410,8 +413,19 @@ impl Page {
         (self.doc.viewport_scroll().y, shown, self.content_height())
     }
 
+    /// Scrolls the page; where the page itself doesn't move (it fits the screen, as apps with a
+    /// scrolling pane of their own do, or it is at its end), whatever scrolls under the pointer
+    /// (or the middle of the screen) moves instead.
     pub fn scroll_by(&mut self, rows: f64) {
+        let before = self.doc.viewport_scroll().y;
         self.doc.scroll_viewport_by(0.0, rows * CELL_H);
+        if self.doc.viewport_scroll().y != before {
+            return;
+        }
+        let (col, row) = self.pointer_cell.unwrap_or((self.cols / 2, self.rows / 2));
+        // (Blitz scrolls what is hovered, so the pointer has to be there.)
+        self.mouse_move(col, row);
+        self.wheel(col, row, rows);
     }
 
     pub fn scroll_to(&mut self, y: f64) {
@@ -488,12 +502,14 @@ impl Page {
     }
 
     pub fn mouse_move(&mut self, col: usize, row: usize) {
+        self.pointer_cell = Some((col, row));
         let e = self.pointer(col, row, false);
         self.send(UiEvent::PointerMove(e));
     }
 
     /// A full click (down + up) at a cell. Links and form buttons end up in `Msg::Navigate`.
     pub fn click(&mut self, col: usize, row: usize) {
+        self.pointer_cell = Some((col, row));
         let down = self.pointer(col, row, true);
         self.send(UiEvent::PointerDown(down));
         let up = self.pointer(col, row, false);
@@ -1552,6 +1568,19 @@ mod script_input_tests {
         let cell = |col: usize, row: usize| &grid.cells[row * grid.cols + col];
         assert_eq!((cell(0, 1).ch, cell(1, 1).ch), ('y', 'x'));
         assert_ne!(cell(1, 1).bg, cell(0, 1).bg, "the cell after the caret is shown in reverse");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn keys_scroll_an_apps_own_pane_when_the_page_cannot_move() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let html = r#"<!doctype html><body style="margin:0; height:100vh; overflow:hidden">
+            <div id="pane" style="height:100vh; overflow-y:auto"><div style="height:2000px">tall</div></div>
+            <script>window.report = () => console.log("pane at " + document.getElementById("pane").scrollTop);</script>"#;
+        let mut page = page_of(tx, html);
+        page.paint();
+        page.scroll_by(5.0);
+        page.run_script("report()");
+        assert_eq!(said(), [format!("pane at {}", 5.0 * CELL_H)]);
     }
 
     #[tokio::test(flavor = "current_thread")]
