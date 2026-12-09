@@ -2385,6 +2385,7 @@
     if (v instanceof Map) return { $: "m", v: Array.from(v, ([k, x]) => [pack(k, seen), pack(x, seen)]) };
     if (v instanceof Set) return { $: "s", v: Array.from(v, (x) => pack(x, seen)) };
     if (v instanceof Error) return { $: "e", n: v.name, m: v.message, s: typeof v.stack === "string" ? v.stack : undefined };
+    if (v instanceof CryptoKey) return { $: "k", a: pack(v.algorithm, seen), u: v.usages, x: v.extractable, v: bytesToBinary(v._raw) };
     if (Array.isArray(v)) return Array.from(v, (x) => pack(x, seen));
     const out = {};
     for (const k of Object.keys(v)) out[k] = pack(v[k], seen);
@@ -2409,6 +2410,7 @@
       case "l": return made(v.n === undefined ? new Blob([binaryToBytes(v.v)], { type: v.t }) : new File([binaryToBytes(v.v)], v.n, { type: v.t }));
       case "m": { const out = made(new Map()); for (const [k, x] of v.v) { const key = unpack(k, met); out.set(key, unpack(x, met)); } return out; }
       case "s": { const out = made(new Set()); for (const x of v.v) out.add(unpack(x, met)); return out; }
+      case "k": return made(new CryptoKey(unpack(v.a, []), v.u, binaryToBytes(v.v), v.x));
       case "e": { const Kind = typeof global[v.n] === "function" && global[v.n].prototype instanceof Error ? global[v.n] : Error; const out = made(new Kind(v.m)); out.name = v.n; if (v.s) out.stack = v.s; return out; }
       default: return plain(v);
     }
@@ -2688,6 +2690,7 @@
     if (v instanceof Map) { out = new Map(); seen.set(v, out); for (const [k, x] of v) out.set(clone(k, seen), clone(x, seen)); return out; }
     if (v instanceof Set) { out = new Set(); seen.set(v, out); for (const x of v) out.add(clone(x, seen)); return out; }
     if (v instanceof Error) { out = new v.constructor(v.message); out.name = v.name; return out; }
+    if (v instanceof CryptoKey) return new CryptoKey(clone(v.algorithm), v.usages, v._raw.slice(), v.extractable);
     out = Array.isArray(v) ? [] : {};
     seen.set(v, out);
     for (const k of Object.keys(v)) out[k] = clone(v[k], seen);
@@ -2698,15 +2701,42 @@
   // Key material never leaves the page's own script world, so a key is its bytes and a note of
   // what it is for.
   class CryptoKey {
-    constructor(algorithm, usages, raw) { this.type = "secret"; this.extractable = false; this.algorithm = algorithm; this.usages = Array.from(usages || []); this._raw = raw; }
+    constructor(algorithm, usages, raw, extractable) { this.type = "secret"; this.extractable = !!extractable; this.algorithm = algorithm; this.usages = Array.from(usages || []); this._raw = raw; }
   }
   const algorithmName = (a) => String(typeof a === "string" ? a : a && a.name).toUpperCase();
+  const hashName = (h) => { const n = algorithmName(h); if (!/^SHA-(1|256|384|512)$/.test(n)) throw new DOMException("Unrecognized hash " + n, "NotSupportedError"); return n; };
   const promised = (fn) => { try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e instanceof DOMException || e instanceof TypeError ? e : new DOMException(e.message, "OperationError")); } };
-  const pbkdf2 = (algorithm, key, bits) => {
-    if (algorithmName(algorithm) !== "PBKDF2" || !(key instanceof CryptoKey) || key.algorithm.name !== "PBKDF2") throw new DOMException("Only PBKDF2 keys can be derived from here", "NotSupportedError");
-    if (!(bits > 0) || bits % 8) throw new DOMException("The length must be a multiple of 8 bits", "OperationError");
-    return binaryToBytes(host(OP.PBKDF2, algorithmName(algorithm.hash), bytesToBinary(key._raw), bytesToBinary(toBytes(algorithm.salt)), Number(algorithm.iterations), bits / 8));
+  const keyFor = (key, name, usage) => {
+    if (!(key instanceof CryptoKey) || key.algorithm.name !== name) throw new DOMException("The key is not a " + name + " key", "InvalidAccessError");
+    if (usage && !key.usages.includes(usage)) throw new DOMException("The key may not be used to " + usage, "InvalidAccessError");
+    return key;
   };
+  const pbkdf2 = (algorithm, key, bits) => {
+    if (algorithmName(algorithm) !== "PBKDF2") throw new DOMException("Only PBKDF2 keys can be derived from here", "NotSupportedError");
+    keyFor(key, "PBKDF2");
+    if (!(bits > 0) || bits % 8) throw new DOMException("The length must be a multiple of 8 bits", "OperationError");
+    return binaryToBytes(host(OP.PBKDF2, hashName(algorithm.hash), bytesToBinary(key._raw), bytesToBinary(toBytes(algorithm.salt)), Number(algorithm.iterations), bits / 8));
+  };
+  const base64url = { encode: (bytes) => btoa(bytesToBinary(bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""), decode: (text) => binaryToBytes(atob(String(text).replace(/-/g, "+").replace(/_/g, "/"))) };
+  // The secret-key algorithms, with what a key of each needs and is.
+  const secretKey = (algorithm, raw, extractable, usages) => {
+    const name = algorithmName(algorithm);
+    if (name === "AES-GCM") {
+      if (raw.length !== 16 && raw.length !== 32) throw new DOMException("AES-GCM keys here are 128 or 256 bits", "DataError");
+      return new CryptoKey({ name, length: raw.length * 8 }, usages, raw, extractable);
+    }
+    if (name === "HMAC") return new CryptoKey({ name, hash: { name: hashName(algorithm.hash) }, length: raw.length * 8 }, usages, raw, extractable);
+    if (name === "PBKDF2") return new CryptoKey({ name }, usages, raw, false);
+    throw new DOMException(name + " keys are not supported here", "NotSupportedError");
+  };
+  const jwkAlg = (key) => (key.algorithm.name === "AES-GCM" ? "A" + key.algorithm.length + "GCM" : "HS" + key.algorithm.hash.name.slice(4));
+  const aesGcm = (encrypt, algorithm, key, data) => {
+    keyFor(key, "AES-GCM", encrypt ? "encrypt" : "decrypt");
+    if (algorithm.tagLength !== undefined && algorithm.tagLength !== 128) throw new DOMException("AES-GCM here uses a 128-bit tag", "NotSupportedError");
+    return binaryToBytes(host(OP.AES_GCM, encrypt, bytesToBinary(key._raw), bytesToBinary(toBytes(algorithm.iv)),
+      bytesToBinary(algorithm.additionalData === undefined ? new Uint8Array(0) : toBytes(algorithm.additionalData)), bytesToBinary(toBytes(data)))).buffer;
+  };
+  const hmac = (key, data) => binaryToBytes(host(OP.HMAC, key.algorithm.hash.name, bytesToBinary(key._raw), bytesToBinary(toBytes(data))));
   const crypto = {
     getRandomValues(array) {
       if (!ArrayBuffer.isView(array) || array instanceof Float32Array || array instanceof Float64Array) throw new TypeError("getRandomValues needs an integer typed array");
@@ -2725,17 +2755,54 @@
         try { return Promise.resolve(binaryToBytes(host(OP.DIGEST, typeof algorithm === "string" ? algorithm : algorithm.name, bytesToBinary(toBytes(data)))).buffer); }
         catch (e) { return Promise.reject(new DOMException(e.message, "NotSupportedError")); }
       },
-      // Keys: PBKDF2 only so far (what proof-of-work checks before a sign-in ask for).
+      // Secret keys only: AES-GCM, HMAC and PBKDF2. The work is ring's.
       importKey(format, data, algorithm, extractable, usages) {
         return promised(() => {
-          if (format !== "raw" || algorithmName(algorithm) !== "PBKDF2") throw new DOMException("Only raw PBKDF2 keys can be imported here", "NotSupportedError");
-          return new CryptoKey({ name: "PBKDF2" }, usages, toBytes(data).slice());
+          if (format === "raw") return secretKey(algorithm, toBytes(data).slice(), extractable, usages);
+          if (format === "jwk") {
+            if (!data || data.kty !== "oct" || typeof data.k !== "string") throw new DOMException("Only secret (oct) JSON web keys can be imported here", "DataError");
+            return secretKey(algorithm, base64url.decode(data.k), extractable, usages);
+          }
+          throw new DOMException("Keys in " + format + " form cannot be imported here", "NotSupportedError");
+        });
+      },
+      exportKey(format, key) {
+        return promised(() => {
+          if (!(key instanceof CryptoKey)) throw new TypeError("exportKey needs a CryptoKey");
+          if (!key.extractable) throw new DOMException("The key cannot be exported", "InvalidAccessError");
+          if (format === "raw") return key._raw.slice().buffer;
+          if (format === "jwk") return { kty: "oct", k: base64url.encode(key._raw), alg: jwkAlg(key), ext: true, key_ops: key.usages.slice() };
+          throw new DOMException("Keys cannot be exported as " + format + " here", "NotSupportedError");
+        });
+      },
+      generateKey(algorithm, extractable, usages) {
+        return promised(() => {
+          const name = algorithmName(algorithm);
+          const bits = name === "HMAC" ? Number(algorithm.length) || { "SHA-1": 512, "SHA-256": 512, "SHA-384": 1024, "SHA-512": 1024 }[hashName(algorithm.hash)] : Number(algorithm.length);
+          if (name !== "AES-GCM" && name !== "HMAC") throw new DOMException(name + " keys cannot be made here", "NotSupportedError");
+          return secretKey(algorithm, binaryToBytes(host(OP.RANDOM, Math.ceil(bits / 8))), extractable, usages);
+        });
+      },
+      encrypt(algorithm, key, data) { return promised(() => { if (algorithmName(algorithm) !== "AES-GCM") throw new DOMException("Only AES-GCM encryption is supported here", "NotSupportedError"); return aesGcm(true, algorithm, key, data); }); },
+      decrypt(algorithm, key, data) { return promised(() => { if (algorithmName(algorithm) !== "AES-GCM") throw new DOMException("Only AES-GCM encryption is supported here", "NotSupportedError"); return aesGcm(false, algorithm, key, data); }); },
+      sign(algorithm, key, data) { return promised(() => { keyFor(key, "HMAC", "sign"); return hmac(key, data).buffer; }); },
+      verify(algorithm, key, signature, data) {
+        return promised(() => {
+          keyFor(key, "HMAC", "verify");
+          const want = hmac(key, data), got = toBytes(signature);
+          let differ = want.length ^ got.length;
+          for (let i = 0; i < want.length; i++) differ |= want[i] ^ (got[i] || 0);
+          return differ === 0;
         });
       },
       deriveBits(algorithm, key, length) { return promised(() => pbkdf2(algorithm, key, length).buffer); },
-      generateKey: unsupported("crypto.subtle.generateKey"), exportKey: unsupported("crypto.subtle.exportKey"),
-      encrypt: unsupported("crypto.subtle.encrypt"), decrypt: unsupported("crypto.subtle.decrypt"), sign: unsupported("crypto.subtle.sign"),
-      verify: unsupported("crypto.subtle.verify"), deriveKey: unsupported("crypto.subtle.deriveKey"),
+      deriveKey(algorithm, key, derived, extractable, usages) {
+        return promised(() => {
+          const name = algorithmName(derived);
+          const bits = name === "HMAC" ? Number(derived.length) || 512 : Number(derived.length);
+          return secretKey(derived, pbkdf2(algorithm, key, bits), extractable, usages);
+        });
+      },
       wrapKey: unsupported("crypto.subtle.wrapKey"), unwrapKey: unsupported("crypto.subtle.unwrapKey"),
     },
   };

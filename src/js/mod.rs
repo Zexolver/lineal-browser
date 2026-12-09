@@ -189,6 +189,11 @@ host_ops! {
     /// `(key)`
     STORAGE_REMOVE = 17,
     STORAGE_CLEAR = 18,
+    /// `(encrypt, key bytes, iv bytes, additional data bytes, data bytes) -> bytes`: AES-GCM
+    /// with a 128-bit tag (decrypting expects the tag at the end, as WebCrypto gives it).
+    AES_GCM = 130,
+    /// `(hash, key bytes, data bytes) -> mac bytes`: HMAC.
+    HMAC = 131,
     /// `(name) -> text | null`: an IndexedDB database of the page's site, as idb.js wrote it.
     IDB_LOAD = 120,
     /// `(name, text | null)`: keeps (or forgets) one.
@@ -543,6 +548,45 @@ pub fn host_call(op: u32, args: &[Value]) -> Result<Value, String> {
                 args.get(1).and_then(Value::str).unwrap_or("").chars().map(|c| c as u32 as u8).collect();
             let digest = ring::digest::digest(algorithm, &data);
             return Ok(Value::Str(digest.as_ref().iter().map(|b| *b as char).collect()));
+        }
+        op::AES_GCM => {
+            use ring::aead;
+            let bytes = |i: usize| -> Vec<u8> {
+                args.get(i).and_then(Value::str).unwrap_or("").chars().map(|c| c as u32 as u8).collect()
+            };
+            let key = bytes(1);
+            let algorithm = match key.len() {
+                16 => &aead::AES_128_GCM,
+                32 => &aead::AES_256_GCM,
+                n => return Err(format!("AES-GCM keys of {} bits are not supported here", n * 8)),
+            };
+            let key = aead::LessSafeKey::new(aead::UnboundKey::new(algorithm, &key).map_err(|_| "bad AES-GCM key")?);
+            let iv = bytes(2);
+            let nonce =
+                aead::Nonce::try_assume_unique_for_key(&iv).map_err(|_| "AES-GCM here takes a 96-bit (12-byte) iv")?;
+            let aad = aead::Aad::from(bytes(3));
+            let mut data = bytes(4);
+            let out: &[u8] = if args.first().is_some_and(Value::truthy) {
+                key.seal_in_place_append_tag(nonce, aad, &mut data).map_err(|_| "AES-GCM encryption failed")?;
+                &data
+            } else {
+                key.open_in_place(nonce, aad, &mut data).map_err(|_| "The data could not be decrypted")?
+            };
+            return Ok(Value::Str(out.iter().map(|b| *b as char).collect()));
+        }
+        op::HMAC => {
+            let algorithm = match args.first().and_then(Value::str).unwrap_or("").to_ascii_uppercase().as_str() {
+                "SHA-1" => ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                "SHA-256" => ring::hmac::HMAC_SHA256,
+                "SHA-384" => ring::hmac::HMAC_SHA384,
+                "SHA-512" => ring::hmac::HMAC_SHA512,
+                other => return Err(format!("Unrecognized hash '{other}' for HMAC")),
+            };
+            let bytes = |i: usize| -> Vec<u8> {
+                args.get(i).and_then(Value::str).unwrap_or("").chars().map(|c| c as u32 as u8).collect()
+            };
+            let tag = ring::hmac::sign(&ring::hmac::Key::new(algorithm, &bytes(1)), &bytes(2));
+            return Ok(Value::Str(tag.as_ref().iter().map(|b| *b as char).collect()));
         }
         op::PBKDF2 => {
             let bytes = |i: usize| -> Vec<u8> {
