@@ -198,6 +198,14 @@ host_ops! {
     WORKER_CLOSE = 85,
     /// In a worker, `(text)`: an error nothing there handled, for the page to hear of.
     WORKER_FAIL = 86,
+
+    /// `(url, "protocol,protocol") -> id`: opens a WebSocket. What happens to it comes back
+    /// through `__lineal.socket(id, kind, ...)`.
+    WS_OPEN = 90,
+    /// `(id, data, is binary)`: binary data one character per byte.
+    WS_SEND = 91,
+    /// `(id, code, reason)`
+    WS_CLOSE = 92,
 }
 
 /// For engine backends: what an `import` of `specifier` inside the module `referrer` refers to.

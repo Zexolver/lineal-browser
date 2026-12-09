@@ -168,6 +168,9 @@
   class AnimationEvent extends Event {
     constructor(type, init) { super(type, init); init = init || {}; this.animationName = init.animationName || ""; this.elapsedTime = init.elapsedTime || 0; this.pseudoElement = init.pseudoElement || ""; }
   }
+  class CloseEvent extends Event {
+    constructor(type, init) { super(type, init); init = init || {}; this.code = init.code || 0; this.reason = init.reason || ""; this.wasClean = !!init.wasClean; }
+  }
   class MessageEvent extends Event {
     constructor(type, init) { super(type, init); init = init || {}; this.data = init.data; this.origin = init.origin || ""; this.ports = init.ports || []; this.source = init.source || null; }
   }
@@ -2350,6 +2353,52 @@
   };
   const packed = (value) => JSON.stringify(pack(value, new Map()));
   const unpacked = (text) => unpack(JSON.parse(text), []);
+  // A WebSocket: the connection itself is Rust's (see `websocket.rs`); this keeps its state and
+  // turns what arrives into events.
+  const sockets = new Map();
+  class WebSocket extends EventTarget {
+    constructor(url, protocols) {
+      super();
+      let href;
+      try { href = new URL(String(url), host(OP.LOCATION)); } catch (e) { throw new DOMException("'" + url + "' is not a valid address", "SyntaxError"); }
+      if (href.protocol === "http:") href.protocol = "ws:"; else if (href.protocol === "https:") href.protocol = "wss:";
+      if ((href.protocol !== "ws:" && href.protocol !== "wss:") || href.hash) throw new DOMException("'" + url + "' is not a WebSocket address", "SyntaxError");
+      const list = protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : Array.from(protocols, String);
+      if (new Set(list).size !== list.length || list.some((p) => !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p))) throw new DOMException("Invalid subprotocol list", "SyntaxError");
+      this.url = href.href; this.readyState = 0; this.protocol = ""; this.extensions = ""; this.bufferedAmount = 0; this.binaryType = "blob";
+      try { this._id = host(OP.WS_OPEN, this.url, list.join(",")); } catch (e) { throw new DOMException(e.message, "SecurityError"); }
+      sockets.set(this._id, this);
+    }
+    send(data) {
+      if (this.readyState === 0) throw new DOMException("The WebSocket is still connecting", "InvalidStateError");
+      if (this.readyState !== 1) return;
+      if (typeof data === "string") host(OP.WS_SEND, this._id, data, false);
+      else host(OP.WS_SEND, this._id, bytesToBinary(toBytes(data)), true);
+    }
+    close(code, reason) {
+      if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999)) throw new DOMException("The close code must be 1000 or 3000-4999", "InvalidAccessError");
+      if (this.readyState >= 2) return;
+      this.readyState = 2;
+      host(OP.WS_CLOSE, this._id, code === undefined ? 1000 : code, reason === undefined ? "" : String(reason));
+    }
+  }
+  for (const [i, name] of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].entries()) { WebSocket[name] = i; WebSocket.prototype[name] = i; }
+  handlerProps(WebSocket.prototype, null, ["open", "message", "error", "close"]);
+  const socketEvent = (id, kind, a, b, c) => {
+    const socket = sockets.get(id);
+    if (!socket) return;
+    if (kind === "open") { socket.readyState = 1; socket.protocol = a; socket.dispatchEvent(new Event("open")); }
+    else if (kind === "text") socket.dispatchEvent(new MessageEvent("message", { data: a, origin: new URL(socket.url).origin }));
+    else if (kind === "binary") {
+      const bytes = binaryToBytes(a);
+      socket.dispatchEvent(new MessageEvent("message", { data: socket.binaryType === "arraybuffer" ? bytes.buffer : new Blob([bytes]), origin: new URL(socket.url).origin }));
+    } else if (kind === "error") socket.dispatchEvent(new Event("error"));
+    else if (kind === "close") {
+      socket.readyState = 3;
+      sockets.delete(id);
+      socket.dispatchEvent(new CloseEvent("close", { code: a, reason: b, wasClean: c }));
+    }
+  };
   // A worker, as its page sees it: a script running on a thread of its own, reached by messages.
   const workers = new Map();
   class Worker extends EventTarget {
@@ -2936,7 +2985,7 @@
       scrollTo() {}, scroll() {}, scrollBy() {}, focus() {}, blur() {}, close() {}, stop() {}, print() {},
       alert(m) { host(OP.CONSOLE, "info", "alert: " + m); }, confirm() { return false; }, prompt() { return null; },
       open() { return null; }, postMessage(data) { setTimeout(() => global.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: global.origin, source: global })), 0); },
-      UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent,
+      UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, WebSocket, CloseEvent,
       PopStateEvent, HashChangeEvent, TransitionEvent, AnimationEvent, Animation, KeyframeEffect, AnimationPlaybackEvent, MutationObserver, Worker,
       IntersectionObserver, ResizeObserver,
       PerformanceObserver: Object.assign(class PerformanceObserver extends Observer {}, { supportedEntryTypes: [] }),
@@ -2970,6 +3019,8 @@
       fetched(id) { fetched(id); wake(); },
       // Back or forward through history, if that stays within this page.
       traverse(delta) { host(OP.EVENT_RESULT, traverse(delta)); wake(); },
+      // Something happened to a WebSocket.
+      socket(id, kind, a, b, c) { socketEvent(id, kind, a, b, c); wake(); },
       // In a worker: the page sent a message.
       message(data) { global.dispatchEvent(new MessageEvent("message", { data: unpacked(data) })); wake(); },
       // In a page: one of its workers sent a message, or failed.

@@ -192,6 +192,7 @@ impl Engine {
                 tx: self.tx.clone(),
                 page: id,
                 requests: Mutex::new(HashMap::new()),
+                sockets: Mutex::new(HashMap::new()),
             };
             Scripting::start(js, &mut doc, url, self.virtual_clock, Box::new(fetcher))
         });
@@ -255,6 +256,11 @@ impl Page {
         if let Some(script) = &mut self.script {
             script.on_event(&mut self.doc, event);
         }
+    }
+
+    /// How many WebSockets the page's scripts have open.
+    pub fn live_sockets(&self) -> usize {
+        self.script.as_ref().map_or(0, |s| s.live_sockets())
     }
 
     /// The page's scripts have all loaded and run (timers aside).
@@ -883,6 +889,8 @@ struct ScriptNet {
     page: u64,
     /// Requests in flight, so they can be given up on.
     requests: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    /// The page's open WebSockets. Dropping one's sender closes it (and all go with the page).
+    sockets: Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<crate::websocket::SocketCommand>>>,
 }
 
 /// Fetches the text of a script or module for a page, unless the filter says no.
@@ -948,6 +956,45 @@ impl crate::script::Fetcher for ScriptNet {
 
     fn set_cookie(&self, url: &Url, text: &str) {
         self.net.client.jar.set_from_script(url, text);
+    }
+
+    fn socket_open(&self, id: u64, page: &Url, url: Url, protocols: Vec<String>) -> bool {
+        use crate::websocket::{Connect, SocketEvent, http_equivalent};
+        let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.sockets.lock().unwrap().insert(id, commands);
+        let (net, tx, number, page) = (self.net.clone(), self.tx.clone(), self.page, page.clone());
+        // Counted as network activity until it has connected (or failed to).
+        net.pending.fetch_add(1, Ordering::Relaxed);
+        self.net.rt.spawn(async move {
+            let connecting = std::sync::atomic::AtomicBool::new(true);
+            let tell = |event: SocketEvent| {
+                if connecting.swap(false, Ordering::Relaxed) {
+                    net.pending.fetch_sub(1, Ordering::Relaxed);
+                }
+                let _ = tx.send(Msg::Script { page: number, event: crate::script::ScriptEvent::Socket { id, event } });
+            };
+            net.client.blocker.wait_ready().await;
+            let http = http_equivalent(&url);
+            if net.client.blocker.should_block(&http, Some(&page), "websocket") {
+                tell(SocketEvent::Error("blocked by the ad and tracker filter".into()));
+                tell(SocketEvent::Closed { code: 1006, reason: String::new(), clean: false });
+                return;
+            }
+            let cookies = reqwest::cookie::CookieStore::cookies(&*net.client.jar, &http);
+            crate::websocket::run(Connect { url, page, protocols, cookies }, receiver, &tell).await;
+            if connecting.load(Ordering::Relaxed) {
+                net.pending.fetch_sub(1, Ordering::Relaxed);
+            }
+        });
+        true
+    }
+
+    fn socket_send(&self, id: u64, command: crate::websocket::SocketCommand) {
+        let mut sockets = self.sockets.lock().unwrap();
+        sockets.retain(|_, s| !s.is_closed());
+        if let Some(socket) = sockets.get(&id) {
+            let _ = socket.send(command);
+        }
     }
 
     fn events(&self) -> Option<Box<dyn Fn(crate::script::ScriptEvent) + Send>> {

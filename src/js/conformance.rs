@@ -173,25 +173,67 @@ pub fn run_pages(engine: &Engine) -> Vec<String> {
 /// The `fetch` checks talk to two little servers here, one playing the page's own origin and one
 /// playing another site, so that what may and may not cross between origins is checked for real.
 fn run_fetch_page(engine: &Engine, runtime: &tokio::runtime::Runtime) -> Vec<String> {
-    let (Ok(main), Ok(other)) =
-        (std::net::TcpListener::bind("127.0.0.1:0"), std::net::TcpListener::bind("127.0.0.1:0"))
-    else {
+    let bind = || std::net::TcpListener::bind("127.0.0.1:0");
+    let (Ok(main), Ok(other), Ok(sockets)) = (bind(), bind(), bind()) else {
         return vec!["could not open test servers".into()];
     };
-    let (main_port, other_port) = match (main.local_addr(), other.local_addr()) {
-        (Ok(a), Ok(b)) => (a.port(), b.port()),
+    let (main_port, other_port, socket_port) = match (main.local_addr(), other.local_addr(), sockets.local_addr()) {
+        (Ok(a), Ok(b), Ok(c)) => (a.port(), b.port(), c.port()),
         _ => return vec!["test servers have no address".into()],
     };
     std::thread::spawn(move || test_server::serve(main, true));
     std::thread::spawn(move || test_server::serve(other, false));
-    let url = url::Url::parse(&format!("http://127.0.0.1:{main_port}/?other={other_port}")).expect("local URL");
-    runtime.block_on(run_page(engine, include_str!("tests/fetch.html"), &url, 39))
+    std::thread::spawn(move || test_server::sockets(sockets));
+    let url = url::Url::parse(&format!("http://127.0.0.1:{main_port}/?other={other_port}&ws={socket_port}"))
+        .expect("local URL");
+    runtime.block_on(run_page(engine, include_str!("tests/fetch.html"), &url, 43))
 }
 
 /// A tiny HTTP server with the routes `tests/fetch.html` uses.
 mod test_server {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
+
+    /// WebSockets: greets with the page's origin, echoes text (with "echo: ") and bytes
+    /// (reversed), picks the subprotocol "chat" if offered, and closes with 4000 on "close".
+    pub fn sockets(listener: TcpListener) {
+        use tungstenite::handshake::server::{Request as Upgrade, Response};
+        use tungstenite::{Message, protocol::CloseFrame, protocol::frame::coding::CloseCode};
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut origin = String::new();
+                // The shape of this callback is tungstenite's.
+                #[allow(clippy::result_large_err)]
+                let pick = |request: &Upgrade, mut response: Response| {
+                    origin = request.headers().get("origin").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+                    let offered =
+                        request.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if offered.split(',').any(|p| p.trim() == "chat") {
+                        response.headers_mut().insert("sec-websocket-protocol", "chat".parse().expect("static header"));
+                    }
+                    Ok(response)
+                };
+                let Ok(mut socket) = tungstenite::accept_hdr(stream, pick) else { return };
+                let _ = socket.send(Message::text(format!("hi from {origin}")));
+                while let Ok(message) = socket.read() {
+                    let reply = match message {
+                        Message::Text(text) if text.as_str() == "close" => {
+                            let frame = CloseFrame { code: CloseCode::from(4000), reason: "bye".into() };
+                            let _ = socket.close(Some(frame));
+                            continue;
+                        }
+                        Message::Text(text) => Message::text(format!("echo: {}", text.as_str())),
+                        Message::Binary(bytes) => Message::binary(bytes.iter().rev().copied().collect::<Vec<u8>>()),
+                        Message::Close(_) => continue,
+                        _ => continue,
+                    };
+                    if socket.send(reply).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
 
     pub fn serve(listener: TcpListener, main: bool) {
         for stream in listener.incoming().flatten() {
@@ -413,7 +455,9 @@ async fn run_page(engine: &Engine, html: &str, url: &url::Url, min_checks: usize
     // External scripts arrive as messages, as in the browser.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut last = std::time::Instant::now();
-    while (pages.pending() > 0 || !page.scripts_idle()) && std::time::Instant::now() < deadline {
+    while (pages.pending() > 0 || !page.scripts_idle() || page.live_sockets() > 0)
+        && std::time::Instant::now() < deadline
+    {
         let next = tokio::time::timeout(std::time::Duration::from_millis(20), rx.recv()).await;
         if let Ok(Some(crate::app::Msg::Script { page: id, event })) = next
             && id == page.id()

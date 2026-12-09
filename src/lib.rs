@@ -17,6 +17,7 @@ mod paint;
 mod profile;
 mod script;
 mod ui;
+mod websocket;
 mod worker;
 
 use std::io::{self, Write};
@@ -490,8 +491,11 @@ async fn settle(engine: &engine::Engine, page: &mut engine::Page, rx: &mut mpsc:
             quiet_ms = 0.0;
             continue;
         }
-        // Answers that arrived while nothing seemed pending.
-        while let Ok(msg) = rx.try_recv() {
+        // Answers that arrived while nothing seemed pending. With WebSockets open, more can come
+        // at any time: the quiet stretch is waited out for real then.
+        let wait = if page.live_sockets() > 0 { Duration::from_millis(100) } else { Duration::ZERO };
+        let mut first = tokio::time::timeout(wait, rx.recv()).await.ok().flatten();
+        while let Some(msg) = first.take().or_else(|| rx.try_recv().ok()) {
             if let app::Msg::Script { page: id, event } = msg
                 && id == page.id()
             {

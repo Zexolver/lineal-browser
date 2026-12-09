@@ -3,6 +3,7 @@
 let checks = 0;
 const eq = (name, got, want) => { checks++; const g = JSON.stringify(got), w = JSON.stringify(want); if (g !== w) console.log("FAIL " + name + ": got " + g + ", wanted " + w); };
 const OTHER = location.origin.replace(/:\d+$/, ":" + new URLSearchParams(location.search).get("other"));
+const SOCKETS = "ws://127.0.0.1:" + new URLSearchParams(location.search).get("ws");
 const fails = async (name, promise, kind) => { try { await promise; eq(name, "resolved", "rejected"); } catch (e) { eq(name, e.name, kind || "TypeError"); } };
 (async () => {
   try {
@@ -76,6 +77,32 @@ const fails = async (name, promise, kind) => { try { await promise; eq(name, "re
     eq("XMLHttpRequest json", [xj.response.n, xj.status], [3, 200]);
     const xe = await new Promise((resolve) => { const x = new XMLHttpRequest(); x.onerror = () => resolve("error:" + x.status); x.onload = () => resolve("load"); x.open("GET", OTHER + "/closed"); x.send(); });
     eq("XMLHttpRequest blocked by CORS", xe, "error:0");
+
+    // WebSockets: open, text and bytes both ways, closed by the server and by the page, failing.
+    const talk = await new Promise((resolve) => {
+      const log = [], s = new WebSocket(SOCKETS + "/talk", ["other", "chat"]);
+      log.push("made " + s.readyState + " " + s.url.startsWith("ws://"));
+      s.binaryType = "arraybuffer";
+      s.onopen = () => { log.push("open " + s.readyState + " " + s.protocol); s.send("hello"); s.send(new Uint8Array([1, 2, 3])); };
+      s.onmessage = (e) => { log.push(typeof e.data === "string" ? e.data : "bytes " + Array.from(new Uint8Array(e.data)).join()); if (log.length === 5) s.send("close"); };
+      s.onclose = (e) => { log.push("close " + e.code + " " + e.reason + " " + e.wasClean + " " + s.readyState); resolve(log); };
+    });
+    eq("WebSocket", talk, ["made 0 true", "open 1 chat", "hi from " + location.origin, "echo: hello", "bytes 3,2,1", "close 4000 bye true 3"]);
+    const ended = await new Promise((resolve) => {
+      const s = new WebSocket(SOCKETS.replace("ws:", "http:")), log = [];
+      s.onmessage = (e) => { log.push(e.data instanceof Blob ? "blob" : e.data); s.close(1000, "done"); log.push("closing " + s.readyState); };
+      s.addEventListener("close", (e) => { log.push("close " + e.code + " " + e.wasClean); resolve(log); });
+    });
+    eq("WebSocket closed by the page", ended, ["hi from " + location.origin, "closing 2", "close 1000 true"]);
+    const refused = await new Promise((resolve) => {
+      const s = new WebSocket("ws://127.0.0.1:1/"), log = [];
+      s.onerror = () => log.push("error " + s.readyState);
+      s.onclose = (e) => { log.push("close " + e.code + " " + e.wasClean); resolve(log); };
+    });
+    eq("WebSocket that cannot connect", refused, ["error 0", "close 1006 false"]);
+    const bad = [];
+    for (const [url, protocols] of [["ftp://x/", undefined], ["ws://x/#frag", undefined], [SOCKETS, ["a", "a"]]]) { try { new WebSocket(url, protocols); bad.push("made"); } catch (e) { bad.push(e.name); } }
+    eq("WebSocket addresses that are refused", bad, ["SyntaxError", "SyntaxError", "SyntaxError"]);
 
     // A worker whose script is fetched: the page's own may be, another origin's may not.
     const answer = await new Promise((resolve) => { const w = new Worker("/worker.js"); w.onmessage = (e) => resolve(e.data); w.onerror = (e) => resolve("error: " + e.message); w.postMessage("hello"); });

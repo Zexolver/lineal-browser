@@ -10,6 +10,7 @@ use blitz_dom::{BaseDocument, LocalName, NodeData, NodeId, QualName, ns};
 use url::Url;
 
 use crate::js::{self, JsError, Value, op};
+use crate::websocket::{SocketCommand, SocketEvent};
 use crate::worker::{Worker, WorkerEvent};
 
 /// What survives between host calls.
@@ -45,6 +46,9 @@ struct State {
     worker_scripts: Vec<(u64, Url, bool)>,
     /// What scripts did to the session history that the browser has yet to take note of.
     history: Vec<HistoryChange>,
+    next_socket: u64,
+    /// WebSockets opened and not yet closed.
+    live_sockets: usize,
 }
 
 /// Something a page's scripts did to the session history.
@@ -546,6 +550,42 @@ impl js::Host for PageHost<'_> {
                 self.state.note(if done { HistoryChange::Moved(delta) } else { HistoryChange::Go(delta) });
                 Value::Undefined
             }
+            op::WS_OPEN => {
+                let url = self.state.url.join(str_arg(args, 0)?).map_err(|_| "The WebSocket address is not valid")?;
+                if !matches!(url.scheme(), "ws" | "wss") || url.fragment().is_some() {
+                    return Err(format!("{url} is not a WebSocket address"));
+                }
+                if url.scheme() == "ws" && self.state.url.scheme() == "https" {
+                    return Err("A secure page may not open an insecure (ws:) WebSocket".into());
+                }
+                let protocols: Vec<String> =
+                    str_arg(args, 1)?.split(',').filter(|p| !p.is_empty()).map(str::to_owned).collect();
+                let id = self.state.next_socket;
+                self.state.next_socket += 1;
+                if !self.state.fetcher.socket_open(id, &self.state.url, url, protocols) {
+                    return Err("WebSockets are not available here".into());
+                }
+                self.state.live_sockets += 1;
+                Value::Num(id as f64)
+            }
+            op::WS_SEND => {
+                let id = args.first().and_then(Value::num).unwrap_or(0.0) as u64;
+                let data = str_arg(args, 1)?;
+                let command = if args.get(2).is_some_and(Value::truthy) {
+                    SocketCommand::Binary(data.chars().map(|c| c as u32 as u8).collect())
+                } else {
+                    SocketCommand::Text(data.to_owned())
+                };
+                self.state.fetcher.socket_send(id, command);
+                Value::Undefined
+            }
+            op::WS_CLOSE => {
+                let id = args.first().and_then(Value::num).unwrap_or(0.0) as u64;
+                let code = args.get(1).and_then(Value::num).unwrap_or(1000.0) as u16;
+                let reason = args.get(2).and_then(Value::str).unwrap_or("").to_owned();
+                self.state.fetcher.socket_send(id, SocketCommand::Close(code, reason));
+                Value::Undefined
+            }
             op::IN_WORKER => Value::Bool(false),
             op::WORKER_START => {
                 let url = self.state.url.join(str_arg(args, 0)?).map_err(|_| "The worker's address is not valid")?;
@@ -702,6 +742,8 @@ pub enum ScriptEvent {
     Fetched { id: u64, result: Result<FetchResponse, String> },
     /// One of the page's workers has something to say.
     Worker { id: u64, event: WorkerEvent },
+    /// Something happened to one of the page's WebSockets.
+    Socket { id: u64, event: SocketEvent },
 }
 
 /// Which requests carry the user's cookies.
@@ -750,6 +792,15 @@ pub trait Fetcher {
     }
 
     fn set_cookie(&self, _url: &Url, _text: &str) {}
+
+    /// Opens WebSocket `id` to `url` for the page at `page`; what happens to it comes back as
+    /// `Socket` events. False if sockets can't be had here.
+    fn socket_open(&self, _id: u64, _page: &Url, _url: Url, _protocols: Vec<String>) -> bool {
+        false
+    }
+
+    /// Something for socket `id` to do. Ignored if it is closed.
+    fn socket_send(&self, _id: u64, _command: SocketCommand) {}
 
     /// A way to hand this page's scripts an event from another thread (its workers use it).
     /// `None` if nothing here listens for such events.
@@ -811,6 +862,8 @@ impl Scripting {
             next_worker: 1,
             worker_scripts: Vec::new(),
             history: Vec::new(),
+            next_socket: 1,
+            live_sockets: 0,
         };
         // The runtime's first act is `dom.js`, which already talks to the page.
         let created = js::with_host(&mut PageHost { doc, state: &mut state }, || (engine.create)());
@@ -1119,6 +1172,24 @@ impl Scripting {
                     false
                 });
             }
+            ScriptEvent::Socket { id, event } => {
+                let call = match event {
+                    SocketEvent::Open(protocol) => {
+                        format!("__lineal.socket({id}, \"open\", {})", json_string(&protocol))
+                    }
+                    SocketEvent::Text(text) => format!("__lineal.socket({id}, \"text\", {})", json_string(&text)),
+                    SocketEvent::Binary(bytes) => {
+                        let binary: String = bytes.iter().map(|b| *b as char).collect();
+                        format!("__lineal.socket({id}, \"binary\", {})", json_string(&binary))
+                    }
+                    SocketEvent::Error(why) => format!("__lineal.socket({id}, \"error\", {})", json_string(&why)),
+                    SocketEvent::Closed { code, reason, clean } => {
+                        self.state.live_sockets = self.state.live_sockets.saturating_sub(1);
+                        format!("__lineal.socket({id}, \"close\", {code}, {}, {clean})", json_string(&reason))
+                    }
+                };
+                self.glue(doc, &call);
+            }
             ScriptEvent::Worker { id, event } => {
                 let Some(worker) = self.state.workers.get(&id) else { return };
                 worker.heard();
@@ -1150,6 +1221,11 @@ impl Scripting {
             }
         }
         self.advance(doc);
+    }
+
+    /// How many WebSockets the page has open (they can bring news at any time).
+    pub fn live_sockets(&self) -> usize {
+        self.state.live_sockets
     }
 
     /// Nothing is left to load or run (timers aside).
