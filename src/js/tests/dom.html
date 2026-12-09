@@ -200,6 +200,11 @@ section("events", () => {
   inner.dispatchEvent(new Event("boom"));
   window.onerror = prev;
   eq("a throwing listener doesn't stop the rest", listenerError, 11);
+  // Without a receiver, the global object is meant (as when a strict-mode script calls them bare).
+  let bare = 0;
+  const onBare = () => bare++;
+  (0, window.addEventListener)("bare", onBare); (0, window.dispatchEvent)(new Event("bare")); (0, window.removeEventListener)("bare", onBare); window.dispatchEvent(new Event("bare"));
+  eq("event methods called bare act on the window", bare, 1);
   outer.remove();
 });
 

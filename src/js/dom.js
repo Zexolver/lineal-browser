@@ -166,24 +166,29 @@
     constructor(type, init) { super(type, init); init = init || {}; this.data = init.data; this.origin = init.origin || ""; this.ports = init.ports || []; this.source = init.source || null; }
   }
 
+  // Called without a receiver (a bare `addEventListener(...)` in strict code), these act on the
+  // global object, as the methods of a browser's global do.
+  const receiver = (self) => (self === undefined || self === null ? global : self);
   class EventTarget {
     addEventListener(type, callback, options) {
       if (!callback) return;
+      const target = receiver(this);
       const capture = typeof options === "boolean" ? options : !!(options && options.capture);
       const once = !!(options && options.once), signal = options && options.signal;
       if (signal && signal.aborted) return;
       heard.add(type);
-      const map = this[LISTENERS] || (this[LISTENERS] = new Map());
+      const map = target[LISTENERS] || (target[LISTENERS] = new Map());
       let list = map.get(type);
       if (!list) map.set(type, (list = []));
       if (list.some((l) => l.callback === callback && l.capture === capture)) return;
       const entry = { callback, capture, once };
       list.push(entry);
-      if (signal) signal.addEventListener("abort", () => this.removeEventListener(type, callback, capture), { once: true });
+      if (signal) signal.addEventListener("abort", () => target.removeEventListener(type, callback, capture), { once: true });
     }
     removeEventListener(type, callback, options) {
       const capture = typeof options === "boolean" ? options : !!(options && options.capture);
-      const list = this[LISTENERS] && this[LISTENERS].get(type);
+      const target = receiver(this);
+      const list = target[LISTENERS] && target[LISTENERS].get(type);
       if (!list) return;
       const i = list.findIndex((l) => l.callback === callback && l.capture === capture);
       if (i >= 0) list.splice(i, 1);
@@ -191,12 +196,13 @@
     dispatchEvent(event) {
       if (!(event instanceof Event)) throw new TypeError("dispatchEvent needs an Event");
       // target, then its ancestors, then the document's window
-      const path = [this];
-      if (this[ID] !== undefined) {
-        for (let n = this.parentNode; n; n = n.parentNode) path.push(n);
+      const target = receiver(this);
+      const path = [target];
+      if (target[ID] !== undefined) {
+        for (let n = target.parentNode; n; n = n.parentNode) path.push(n);
         if (path[path.length - 1] === document) path.push(global);
       }
-      event.target = this; event._path = path; event._stop = event._stopNow = false;
+      event.target = target; event._path = path; event._stop = event._stopNow = false;
       const run = (node, phase) => {
         event.currentTarget = node; event.eventPhase = phase;
         const list = node[LISTENERS] && node[LISTENERS].get(event.type);
@@ -208,13 +214,13 @@
         for (const l of list.slice()) {
           if (event._stopNow) break;
           if (phase === 1 ? !l.capture : phase === 3 && l.capture) continue;
-          if (l.once) this.removeEventListener.call(node, event.type, l.callback, l.capture);
+          if (l.once) target.removeEventListener.call(node, event.type, l.callback, l.capture);
           const cb = l.callback;
           try { typeof cb === "function" ? cb.call(node, event) : cb.handleEvent(event); } catch (e) { report(e); }
         }
       };
       for (let i = path.length - 1; i > 0 && !event._stop; i--) run(path[i], 1);
-      if (!event._stop) run(this, 2);
+      if (!event._stop) run(target, 2);
       if (event.bubbles) for (let i = 1; i < path.length && !event._stop; i++) run(path[i], 3);
       event.currentTarget = null; event.eventPhase = 0;
       return !event.defaultPrevented;
