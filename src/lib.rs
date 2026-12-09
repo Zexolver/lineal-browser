@@ -50,6 +50,7 @@ Options:
       --private      keep nothing on disk (no profile)
       --no-blocking  don't block ads and trackers
       --console      with --dump: also print everything the page's scripts log
+      --log FILE     in the browser: add everything the pages' scripts log to FILE
       --js CODE      run CODE in the page (for debugging pages): with --dump once it has
                      loaded, in the browser as soon as the first page is built
       --update-filters  download the ad-blocking filter lists now, then exit
@@ -81,6 +82,7 @@ struct Args {
     update_filters: bool,
     console: bool,
     js: Option<String>,
+    log: Option<std::path::PathBuf>,
 }
 
 fn parse_args(engine: Option<&js::Engine>) -> Result<Args, String> {
@@ -95,6 +97,7 @@ fn parse_args(engine: Option<&js::Engine>) -> Result<Args, String> {
         update_filters: false,
         console: false,
         js: None,
+        log: None,
     };
     let mut words = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -129,6 +132,7 @@ fn parse_args(engine: Option<&js::Engine>) -> Result<Args, String> {
             "-c" | "--container" => args.container = Some(it.next().ok_or("--container needs a name")?),
             "--console" => args.console = true,
             "--js" => args.js = Some(it.next().ok_or("--js needs some code")?),
+            "--log" => args.log = Some(it.next().ok_or("--log needs a file")?.into()),
             "--no-blocking" => args.blocking = false,
             "--update-filters" => args.update_filters = true,
             "--private" => args.private = true,
@@ -233,7 +237,15 @@ pub fn run_cli(engine: Option<js::Engine>) -> ExitCode {
     };
     let result = match args.output {
         Output::Browser => runtime
-            .block_on(run(req, search, profile, &container, args.blocking, engine, args.js.clone()))
+            .block_on(run(
+                req,
+                search,
+                profile,
+                &container,
+                args.blocking,
+                engine,
+                Debugging { js: args.js.clone(), log: args.log.clone() },
+            ))
             .map_err(|e| e.to_string()),
         _ => runtime.block_on(dump(req, &search, &args, profile, &container, engine)),
     };
@@ -250,6 +262,12 @@ fn runtime_for_update() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()
 }
 
+/// Help for debugging pages in the browser: `--js` and `--log`.
+struct Debugging {
+    js: Option<String>,
+    log: Option<std::path::PathBuf>,
+}
+
 async fn run(
     start: Request,
     search: String,
@@ -257,8 +275,18 @@ async fn run(
     container: &str,
     blocking: bool,
     js: Option<js::Engine>,
-    startup_js: Option<String>,
+    debugging: Debugging,
 ) -> io::Result<()> {
+    let mut log = match debugging.log {
+        Some(path) => Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?,
+        ),
+        None => None,
+    };
     let jar = profile.cookie_jar(container).map_err(io::Error::other)?;
     let cache = profile.http_cache(container).map_err(io::Error::other)?;
     let blocker = Arc::new(if blocking { blocker::Blocker::loading() } else { blocker::Blocker::disabled() });
@@ -279,7 +307,7 @@ async fn run(
     crossterm::execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
 
     let mut app = app::App::new(client, tx, search, js);
-    app.startup_js = startup_js;
+    app.startup_js = debugging.js;
     let size = terminal.size()?;
     app.set_viewport(0, 2, size.width as usize, size.height.saturating_sub(2) as usize);
     app.navigate(start);
@@ -345,6 +373,13 @@ async fn run(
                 io::stdout(),
                 crossterm::style::Print(format!("\x1b]52;c;{}\x07", base64(cut.as_bytes())))
             );
+        }
+        // What scripts logged: to the --log file, or nowhere (rather than piling up).
+        let lines = js::take_console();
+        if let Some(file) = &mut log {
+            for line in lines {
+                let _ = writeln!(file, "[{}] {}", line.level, line.text);
+            }
         }
         if app.quit {
             break Ok(());
