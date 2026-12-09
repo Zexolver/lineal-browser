@@ -51,6 +51,8 @@ Options:
       --no-blocking  don't block ads and trackers
       --console      with --dump: also print everything the page's scripts log
       --log FILE     in the browser: add everything the pages' scripts log to FILE
+      --smooth       blend colours at the edges of shapes (default: each cell takes the colour
+                     covering most of it, so nothing comes out faint)
       --js CODE      run CODE in the page (for debugging pages): with --dump once it has
                      loaded, in the browser as soon as the first page is built
       --update-filters  download the ad-blocking filter lists now, then exit
@@ -133,6 +135,7 @@ fn parse_args(engine: Option<&js::Engine>) -> Result<Args, String> {
             "--console" => args.console = true,
             "--js" => args.js = Some(it.next().ok_or("--js needs some code")?),
             "--log" => args.log = Some(it.next().ok_or("--log needs a file")?.into()),
+            "--smooth" => paint::SMOOTH.store(true, std::sync::atomic::Ordering::Relaxed),
             "--no-blocking" => args.blocking = false,
             "--update-filters" => args.update_filters = true,
             "--private" => args.private = true,

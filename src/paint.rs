@@ -445,6 +445,34 @@ struct Canvas<'a> {
 
 impl Canvas<'_> {
     /// Average color of a pixel rectangle (clamped to the canvas).
+    /// The colour of an area as a cell shows it: [`Canvas::avg`] in smooth mode, otherwise the
+    /// colour covering most of it, so a shape's soft edge or a sliver of it doesn't leave a faint
+    /// cell beside the solid ones.
+    fn sample(&self, x0: usize, y0: f64, x1: usize, y1: f64) -> [u8; 3] {
+        if SMOOTH.load(std::sync::atomic::Ordering::Relaxed) {
+            self.avg(x0, y0, x1, y1)
+        } else {
+            self.dominant(x0, y0, x1, y1)
+        }
+    }
+
+    fn dominant(&self, x0: usize, y0: f64, x1: usize, y1: f64) -> [u8; 3] {
+        let y0 = (y0.max(0.0) as usize).min(self.height.saturating_sub(1));
+        let y1 = (y1.ceil().max(0.0) as usize).clamp(y0 + 1, self.height.max(1));
+        let mut counts: Vec<([u8; 3], u32)> = Vec::new();
+        for y in y0..y1 {
+            for p in &self.pixels[y * self.width + x0..y * self.width + x1] {
+                let white = 255 - p.a as u16;
+                let c = [(p.r as u16 + white) as u8, (p.g as u16 + white) as u8, (p.b as u16 + white) as u8];
+                match counts.iter_mut().find(|(k, _)| *k == c) {
+                    Some((_, n)) => *n += 1,
+                    None => counts.push((c, 1)),
+                }
+            }
+        }
+        counts.iter().max_by_key(|(_, n)| *n).map_or([255; 3], |(c, _)| *c)
+    }
+
     fn avg(&self, x0: usize, y0: f64, x1: usize, y1: f64) -> [u8; 3] {
         let y0 = (y0.max(0.0) as usize).min(self.height.saturating_sub(1));
         let y1 = (y1.ceil().max(0.0) as usize).clamp(y0 + 1, self.height.max(1));
@@ -464,6 +492,10 @@ impl Canvas<'_> {
     }
 }
 
+/// `--smooth`: cells show the average colour of what they cover (soft edges come out faint)
+/// rather than the colour covering most of it.
+pub static SMOOTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn compose(cols: usize, rows: usize, canvas: &Canvas, mut text: Vec<Text>, hlines: &[Line], vlines: &[Line]) -> Grid {
     text.sort_by(|a, b| a.baseline.total_cmp(&b.baseline));
     let baselines: Vec<f64> = text.iter().map(|t| t.baseline).collect();
@@ -476,9 +508,9 @@ fn compose(cols: usize, rows: usize, canvas: &Canvas, mut text: Vec<Text>, hline
         let ym = (y0 + y1) / 2.0;
         for col in 0..cols {
             let (x0, x1) = ((col as f64 * CELL_W) as usize, ((col + 1) as f64 * CELL_W) as usize);
-            let (top, bottom) = (canvas.avg(x0, y0, x1, ym), canvas.avg(x0, ym, x1, y1));
+            let (top, bottom) = (canvas.sample(x0, y0, x1, ym), canvas.sample(x0, ym, x1, y1));
             cells.push(if distance(top, bottom) < 24 {
-                Cell { ch: ' ', fg: top, bg: canvas.avg(x0, y0, x1, y1), attrs: 0, marks: [0; 2] }
+                Cell { ch: ' ', fg: top, bg: canvas.sample(x0, y0, x1, y1), attrs: 0, marks: [0; 2] }
             } else {
                 Cell { ch: '▀', fg: top, bg: bottom, attrs: 0, marks: [0; 2] }
             });
@@ -533,7 +565,7 @@ fn compose(cols: usize, rows: usize, canvas: &Canvas, mut text: Vec<Text>, hline
         }
         let (x0, x1) = ((col as f64 * CELL_W) as usize, ((col + 1) as f64 * CELL_W) as usize);
         let qx = (x1 - x0) / 4;
-        let bg = canvas.avg(x0 + qx, t.baseline - 9.0, x1 - qx, t.baseline - 1.0);
+        let bg = canvas.sample(x0 + qx, t.baseline - 9.0, x1 - qx, t.baseline - 1.0);
         cells[row * cols + col] = Cell { ch: t.ch, fg: t.rgb, bg, attrs: t.attrs, marks: [0; 2] };
     }
     let mut grid = Grid { cols, rows, cells, map };
