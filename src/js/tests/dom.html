@@ -552,7 +552,7 @@ section("smaller things", () => {
 
 // Things that finish later: checked from the load event and from timers.
 const mutations = [];
-const observer = new MutationObserver((records) => { for (const r of records) mutations.push(r.type + (r.attributeName ? ":" + r.attributeName + "=" + r.oldValue : "") + (r.addedNodes.length ? "+" + r.addedNodes.length : "") + (r.removedNodes.length ? "-" + r.removedNodes.length : "")); });
+const observer = new MutationObserver((records) => { for (const r of records) mutations.push(r.type + (r.attributeName ? ":" + r.attributeName + "=" + r.oldValue : "") + (r.addedNodes.length ? "+" + r.addedNodes.length + (r.addedNodes.item(0) === r.addedNodes[0] && r.addedNodes instanceof NodeList ? "" : " (not a NodeList)") : "") + (r.removedNodes.length ? "-" + r.removedNodes.length : "")); });
 const watched = document.createElement("div");
 document.body.appendChild(watched);
 observer.observe(watched, { childList: true, attributes: true, attributeOldValue: true, subtree: true, characterData: true });

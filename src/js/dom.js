@@ -315,10 +315,12 @@
         if (type === "childList" ? !opts.childList : type === "attributes" ? !opts.attributes : !opts.characterData) continue;
         if (reg.node !== target && !(opts.subtree && reg.node.contains(target))) continue;
         if (type === "attributes" && opts.attributeFilter && !opts.attributeFilter.includes(extra.attributeName)) continue;
+        // The node lists are NodeLists (code walks them with `item()`).
+        const nodes = (a) => { const l = new NodeList(); if (a) for (const n of a) l.push(n); return l; };
         ob._queue.push(Object.assign({
-          type, target, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null,
+          type, target, previousSibling: null, nextSibling: null,
           attributeName: null, attributeNamespace: null, oldValue: null,
-        }, extra));
+        }, extra, { addedNodes: nodes(extra.addedNodes), removedNodes: nodes(extra.removedNodes) }));
         hit = true;
         break;
       }
