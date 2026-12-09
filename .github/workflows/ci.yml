@@ -56,6 +56,9 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: test
+    # macOS runners are often cancelled (time limits on GitHub's side); that must not hold back
+    # the other platforms. A test that really failed still does.
+    if: always() && needs.test.result != 'failure'
     strategy:
       fail-fast: false
       matrix:
@@ -120,7 +123,9 @@ jobs:
 
   release:
     name: Draft release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Drafted even when a macOS build was cancelled or failed, as long as every other platform's
+    # archive is there (checked below).
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build.result != 'skipped'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -130,6 +135,12 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Every Windows and Linux archive is there
+        run: |
+          for t in x86_64-pc-windows-msvc.zip aarch64-pc-windows-msvc.zip x86_64-unknown-linux-musl.tar.gz \
+                   aarch64-unknown-linux-musl.tar.gz armv7-unknown-linux-musleabihf-nojs.tar.gz riscv64gc-unknown-linux-musl-nojs.tar.gz; do
+            ls dist | grep -q -- "-$t\$" || { echo "missing: $t"; exit 1; }
+          done
       - run: cd dist && sha256sum * > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
