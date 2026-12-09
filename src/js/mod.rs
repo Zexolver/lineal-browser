@@ -148,6 +148,8 @@ host_ops! {
     SET_VALUE = 61,
     GET_CHECKED = 62,
     SET_CHECKED = 63,
+    /// `(id, property) -> computed value as CSS text` ("" if it has none).
+    COMPUTED_STYLE = 57,
     /// `(id)`: gives an element the keyboard focus; `BLUR()` takes it away.
     FOCUS = 64,
     BLUR = 65,

@@ -348,6 +348,59 @@ section("smaller things", () => {
   eq("XMLSerializer", new XMLSerializer().serializeToString(parsed.querySelector("b")), "<b>y</b>");
   eq("media elements", [typeof document.createElement("video").play, document.createElement("audio").canPlayType("audio/mp3")], ["function", ""]);
   eq("storage estimate", typeof navigator.storage.estimate, "function");
+  // Computed styles come from the style engine.
+  const styled = document.createElement("div"); styled.style.cssText = "display: flex; margin: 4px 8px; width: 120px; height: 30px; opacity: 0.5; color: rgb(255, 0, 0)";
+  document.body.appendChild(styled);
+  const cs = getComputedStyle(styled);
+  eq("getComputedStyle", [cs.display, cs.width, cs.height, cs.opacity, cs.marginTop, cs.getPropertyValue("margin-left"), cs.margin, cs.color, cs.position, parseFloat(cs.height), cs.notAProperty],
+    ["flex", "120px", "30px", "0.5", "4px", "8px", "4px 8px 4px 8px", "rgb(255, 0, 0)", "static", 30, ""]);
+  // An element with a transition tells of its end after its style changes (nothing animates here).
+  const fader = document.createElement("div"); fader.style.cssText = "transition: opacity 0.3s; opacity: 0"; document.body.appendChild(fader);
+  window.__ended = [];
+  fader.addEventListener("transitionend", (e) => window.__ended.push(e.propertyName + ":" + getComputedStyle(fader).opacity));
+  setTimeout(() => { fader.style.opacity = "1"; }, 20);
+  const plain = document.createElement("div"); document.body.appendChild(plain);
+  plain.addEventListener("transitionend", () => window.__ended.push("NO TRANSITION DEFINED"));
+  setTimeout(() => { plain.className = "changed"; }, 20);
+  // Animations keep time: over when the clock says so, told of in all three ways, and one
+  // that fills forwards leaves its last frame on the element.
+  const moved = document.createElement("div"); document.body.appendChild(moved);
+  const told = (window.__animation = []);
+  const anim = moved.animate({ opacity: [0, 1], transform: ["scale(0.5)", "none"] }, { duration: 60, fill: "both" });
+  told.push("starts " + anim.playState + " opacity=" + moved.style.opacity + " listed=" + (moved.getAnimations()[0] === anim));
+  setTimeout(() => told.push("midway " + anim.playState + " " + (anim.currentTime > 0 && anim.currentTime < 60) + " " + (anim.effect.getComputedTiming().progress < 1)), 30);
+  anim.onfinish = (e) => told.push("onfinish " + anim.playState + " opacity=" + moved.style.opacity + " transform=" + moved.style.transform + " at " + e.currentTime);
+  anim.addEventListener("finish", () => told.push("finish event"));
+  anim.finished.then((a) => told.push("finished promise " + (a === anim)));
+  const dropped = moved.animate([{ opacity: 1 }, { opacity: 0 }], 100); dropped.finished.catch((e) => told.push("cancelled " + e.name)); dropped.cancel();
+  // One put together by hand does nothing until it is started, here 10ms from now.
+  const sized = document.createElement("div"); document.body.appendChild(sized);
+  const byHand = new Animation(new KeyframeEffect(sized, [{ width: "10px" }, { width: "20px" }], { duration: 40, fill: "forwards" }));
+  told.push("by hand " + byHand.playState + " " + byHand.currentTime);
+  byHand.startTime = document.timeline.currentTime + 10;
+  told.push("by hand started " + byHand.playState + " " + (byHand.currentTime < 0));
+  byHand.onfinish = () => {
+    told.push("by hand over width=" + sized.style.width + " after " + Math.round(document.timeline.currentTime - byHand.startTime));
+    byHand.cancel();
+    told.push("by hand cancelled " + byHand.playState + " width=" + JSON.stringify(sized.style.width));
+  };
+  // What the page itself sets meanwhile is not taken back with the animation.
+  const kept = sized.animate([{ height: "1px" }, { height: "2px" }], { duration: 20, fill: "forwards" });
+  kept.onfinish = () => { sized.style.height = "2px"; kept.cancel(); told.push("the page's own height stays " + sized.style.height); };
+  const quick = sized.animate([{ color: "red" }, { color: "blue" }], 5000); quick.finish();
+  told.push("finish() " + quick.playState + " " + quick.currentTime);
+  const held = sized.animate([{ color: "red" }, { color: "blue" }], { duration: 100, direction: "reverse" }); held.pause(); held.currentTime = 25;
+  told.push("held " + held.playState + " " + held.currentTime + " " + held.effect.getComputedTiming().progress);
+  held.playbackRate = 2; held.play();
+  setTimeout(() => told.push("double speed " + held.playState), 45);
+  // Size and visibility observers report in.
+  const box = document.createElement("div"); box.style.cssText = "width: 200px; height: 48px"; document.body.appendChild(box);
+  const sizes = (window.__sizes = []);
+  new ResizeObserver((entries) => { for (const e of entries) sizes.push(e.contentRect.width + "x" + e.contentRect.height + (e.borderBoxSize[0].blockSize === e.contentRect.height ? "" : "?")); }).observe(box);
+  setTimeout(() => { box.style.height = "96px"; }, 60);
+  window.__visible = [];
+  new IntersectionObserver((entries) => { for (const e of entries) window.__visible.push(e.isIntersecting + ":" + e.target.localName); }).observe(box);
+  // (Last in this section: a stylesheet on its way holds styling back until it arrives.)
   // What a bundler runtime does to load a CSS chunk, and what code does to wait for an image.
   const loads = (window.__loads = []);
   const sheet = document.createElement("link"); sheet.rel = "stylesheet"; sheet.href = "data:text/css,p{}";
@@ -390,6 +443,14 @@ setTimeout(() => {
   eq("BroadcastChannel", window.__channel, ["b:1"]);
   eq("a detached image reports itself loaded", window.__img, "loaded");
   eq("added stylesheets and images report load", window.__loads.sort(), ["image", "stylesheet"]);
+  eq("ResizeObserver reports the size, then the change", window.__sizes.filter((s) => s !== "0x0"), ["200x48", "200x96"]);
+  eq("IntersectionObserver reports once", window.__visible, ["true:div"]);
+  eq("transitionend, with the style already at its end", window.__ended, ["opacity:1"]);
+  eq("animations", window.__animation.sort(), [
+    "by hand cancelled idle width=\"\"", "by hand idle null", "by hand over width=20px after 40", "by hand started running true", "cancelled AbortError",
+    "double speed finished", "finish event", "finish() finished 5000", "finished promise true", "held paused 25 0.75", "midway running true true",
+    "onfinish finished opacity=1 transform=none at 60", "starts running opacity= listed=true", "the page's own height stays 2px",
+  ]);
   eq("SHA-256 of 'abc'", window.__sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   console.log("DONE " + count);
 }, 200);

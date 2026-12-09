@@ -426,41 +426,7 @@ async fn dump(
         }
         let html = if doc.is_html() { doc.text.clone() } else { pages::plain_text(&doc.text) };
         let mut page = engine.page(&html, &doc.url, cols, 50);
-        // Let the page settle: wait for what it asks of the network, let its timers run, and go
-        // round again if those timers asked for more (an app fetching its next piece). Page
-        // time passes at the real pace while the network is busy, so timers and requests
-        // interleave as they would live; once it is quiet, two more (virtual) seconds pass.
-        let deadline = Instant::now() + Duration::from_secs(25);
-        let mut last = Instant::now();
-        let mut quiet_ms = 0.0;
-        while Instant::now() < deadline && !page.script_navigation_pending() {
-            if engine.pending() > 0 || !page.scripts_idle() {
-                let next = tokio::time::timeout(Duration::from_millis(20), rx.recv()).await;
-                if let Ok(Some(app::Msg::Script { page: id, event })) = next
-                    && id == page.id()
-                {
-                    page.script_event(event);
-                }
-                page.pass_script_time(last.elapsed().as_secs_f64() * 1000.0);
-                last = Instant::now();
-                quiet_ms = 0.0;
-                continue;
-            }
-            // Answers that arrived while nothing seemed pending.
-            while let Ok(msg) = rx.try_recv() {
-                if let app::Msg::Script { page: id, event } = msg
-                    && id == page.id()
-                {
-                    page.script_event(event);
-                }
-            }
-            if quiet_ms >= 2000.0 {
-                break;
-            }
-            page.pass_script_time(100.0);
-            quiet_ms += 100.0;
-            last = Instant::now();
-        }
+        settle(&engine, &mut page, &mut rx).await;
         match page.take_script_navigation() {
             Some((url, _)) if hops < 5 => {
                 hops += 1;
@@ -475,6 +441,8 @@ async fn dump(
     tokio::time::sleep(Duration::from_millis(50)).await;
     if let Some(code) = &args.js {
         page.run_script(code);
+        // What the snippet set off (a click's effects, say) gets to play out too.
+        settle(&engine, &mut page, &mut rx).await;
     }
     for line in js::take_console() {
         if console || matches!(line.level, "error" | "warn") {
@@ -497,6 +465,45 @@ async fn dump(
         _ => grid.text(),
     };
     out.write_all(text.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Lets a page come to rest: waits for what it asks of the network, lets its timers run, and
+/// goes round again if those timers asked for more (an app fetching its next piece). Page time
+/// passes at the real pace while the network is busy, so timers and requests interleave as they
+/// would live; once it is quiet, two more (virtual) seconds pass. Stops early if the page asks
+/// to go elsewhere.
+async fn settle(engine: &engine::Engine, page: &mut engine::Page, rx: &mut mpsc::UnboundedReceiver<app::Msg>) {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut last = Instant::now();
+    let mut quiet_ms = 0.0;
+    while Instant::now() < deadline && !page.script_navigation_pending() {
+        if engine.pending() > 0 || !page.scripts_idle() {
+            let next = tokio::time::timeout(Duration::from_millis(20), rx.recv()).await;
+            if let Ok(Some(app::Msg::Script { page: id, event })) = next
+                && id == page.id()
+            {
+                page.script_event(event);
+            }
+            page.pass_script_time(last.elapsed().as_secs_f64() * 1000.0);
+            last = Instant::now();
+            quiet_ms = 0.0;
+            continue;
+        }
+        // Answers that arrived while nothing seemed pending.
+        while let Ok(msg) = rx.try_recv() {
+            if let app::Msg::Script { page: id, event } = msg
+                && id == page.id()
+            {
+                page.script_event(event);
+            }
+        }
+        if quiet_ms >= 2000.0 {
+            break;
+        }
+        page.pass_script_time(100.0);
+        quiet_ms += 100.0;
+        last = Instant::now();
+    }
 }
 
 /// The rendered cells as HTML, colors included (handy for sharing or checking a rendering).

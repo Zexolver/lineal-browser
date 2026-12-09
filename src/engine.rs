@@ -184,7 +184,7 @@ impl Engine {
             ..Default::default()
         };
         let mut doc = HtmlDocument::from_html(html, config);
-        doc.resolve(0.0);
+        resolve(&mut doc);
         let id = self.next_page.fetch_add(1, Ordering::Relaxed);
         let script = self.js.as_ref().and_then(|js| {
             let fetcher = ScriptNet {
@@ -209,6 +209,19 @@ impl Engine {
             page.doc.scroll_to_fragment(fragment);
         }
         page
+    }
+}
+
+/// Runs style and layout with CSS transitions and animations jumping straight to their end.
+/// A terminal has nothing to animate with, and an element caught half way through a fade-in
+/// would simply stay invisible; so the animation clock leaps ahead on every pass, and a pass
+/// that started something is followed by one that finishes it.
+pub(crate) fn resolve(doc: &mut BaseDocument) {
+    static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let leap = || CLOCK.fetch_add(1, Ordering::Relaxed) as f64 * 1.0e6;
+    doc.resolve(leap());
+    if doc.is_animating() {
+        doc.resolve(leap());
     }
 }
 
@@ -326,7 +339,7 @@ impl Page {
     /// Applies loaded resources and re-runs style and layout.
     pub fn update(&mut self) {
         self.doc.handle_messages();
-        self.doc.resolve(0.0);
+        resolve(&mut self.doc);
     }
 
     pub fn paint(&mut self) -> Grid {

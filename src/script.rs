@@ -126,6 +126,13 @@ impl PageHost<'_> {
         Ok(())
     }
 
+    /// Scripts measure right after changing things; give them fresh numbers.
+    fn fresh_layout(&mut self) {
+        if std::mem::take(&mut self.state.stale_layout) {
+            crate::engine::resolve(self.doc);
+        }
+    }
+
     fn selector_error(selector: &str) -> String {
         format!("'{selector}' is not a valid selector")
     }
@@ -354,14 +361,17 @@ impl js::Host for PageHost<'_> {
             op::RECT => {
                 let id = id_arg(args, 0)?;
                 self.node(id)?;
-                // Scripts measure right after changing things; give them fresh numbers.
-                if std::mem::take(&mut self.state.stale_layout) {
-                    self.doc.resolve(0.0);
-                }
+                self.fresh_layout();
                 match self.doc.get_client_bounding_rect(id) {
                     Some(r) => Value::Str(format!("{},{},{},{}", r.x, r.y, r.width, r.height)),
                     None => Value::Str("0,0,0,0".into()),
                 }
+            }
+            op::COMPUTED_STYLE => {
+                let (id, name) = (id_arg(args, 0)?, str_arg(args, 1)?);
+                self.node(id)?;
+                self.fresh_layout();
+                Value::Str(computed_style(self.doc, id, name).unwrap_or_default())
             }
             op::VIEWPORT => {
                 let viewport = self.doc.viewport();
@@ -494,6 +504,25 @@ impl js::Host for PageHost<'_> {
             }
             _ => return Err(format!("host call {op} is not available")),
         })
+    }
+}
+
+/// One property of an element's computed style, as CSS text.
+fn computed_style(doc: &BaseDocument, id: NodeId, name: &str) -> Option<String> {
+    use style::properties::PropertyId;
+    let node = doc.get_node(id)?;
+    // Sizes are reported as laid out, which is what scripts want from them (`auto` is no use).
+    if matches!(name, "width" | "height") && node.is_element() {
+        let layout = node.final_layout();
+        let px = if name == "width" { layout.content_box_width() } else { layout.content_box_height() };
+        return Some(format!("{px}px"));
+    }
+    let styles = node.primary_styles()?;
+    let property = PropertyId::parse_enabled_for_all_content(name).ok()?;
+    match property.as_shorthand() {
+        // Shorthands have no single value; `dom.js` puts the common ones together.
+        Ok(_) => None,
+        Err(longhand) => Some(styles.computed_value_to_string(longhand)),
     }
 }
 

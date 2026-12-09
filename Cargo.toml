@@ -30,6 +30,8 @@ encoding_rs = "0.8.42"
 blitz-dom = { version = "=0.3.0-beta.2", default-features = false, features = ["floats"] }
 blitz-html = "=0.3.0-beta.2"
 blitz-traits = "=0.3.0-beta.2"
+# Stylo itself (the version Blitz uses), to read computed styles for `getComputedStyle`.
+style = { package = "stylo", version = "=0.20.0" }
 blitz-paint = { version = "=0.3.0-beta.2", default-features = false }
 anyrender = "0.13"
 anyrender_vello_cpu = "0.17"
