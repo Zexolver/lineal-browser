@@ -227,6 +227,7 @@ pub(crate) fn resolve(doc: &mut BaseDocument) {
         doc.resolve(leap());
     }
     relayout_stale_text(doc, |doc| doc.resolve(leap()));
+    rebreak_plain_text(doc);
     fix_containing_blocks(doc);
     hide_clipped_away(doc);
     place_hoisted(doc);
@@ -343,7 +344,7 @@ fn stale_text(doc: &BaseDocument) -> Vec<(blitz_dom::NodeId, u32, u32)> {
                     && node.style().max_size.width.is_auto()
                     && let Some(parent_id) = node.layout_parent.get()
                     && let Some(parent) = tree.get(parent_id)
-                    && in_block_flow(parent)
+                    && lays_out_blocks(parent)
                 {
                     let p = parent.unrounded_layout();
                     let width = p.size.width - p.padding.left - p.padding.right - p.border.left - p.border.right;
@@ -371,17 +372,75 @@ fn stale_text(doc: &BaseDocument) -> Vec<(blitz_dom::NodeId, u32, u32)> {
                     - l.border.bottom
                     - l.scrollbar_size.height;
                 let broken_at = text.layout.layout_max_advance() / scale;
-                // (A narrow break that still fits its box is left alone: some are right.)
+                // Broken too narrow and running out of the bottom of its box, or broken wider
+                // than its box (and cut off at its edge).
+                // (Plain text is broken again in place instead: see `rebreak_plain_text`.)
                 let stale = text.layout.len() > 1
+                    && !text.layout.inline_boxes().is_empty()
                     && width > 0.0
                     && broken_at.is_finite()
-                    && (broken_at - width).abs() > 2.0
-                    && text.layout.height() / scale > height + 2.0;
+                    && (broken_at > width + 2.0
+                        || broken_at < width - 2.0 && text.layout.height() / scale > height + 2.0);
                 let key = (id, broken_at.to_bits(), width.to_bits());
                 (stale && !stuck.contains(&key)).then_some(key)
             })
             .collect()
     })
+}
+
+/// Text with nothing but text in it (no inline boxes) that the layout left broken for another
+/// width than its box's (see [`stale_text`]) is broken again for its box, in place: the box is
+/// the right size, only its lines are not. Laying it out again does not always help, as a later
+/// measurement can break it wrong again (GitHub's README came out cut off at its edge).
+fn rebreak_plain_text(doc: &mut BaseDocument) {
+    use parley::layout::{Alignment, AlignmentOptions};
+    use style::values::specified::TextAlignKeyword;
+    let scale = doc.viewport().scale();
+    let stale: Vec<(blitz_dom::NodeId, f32, Alignment)> = doc
+        .tree()
+        .iter()
+        .filter_map(|(id, node)| {
+            if !node.is_element() {
+                return None;
+            }
+            let text = node.element_data()?.inline_layout_data.as_ref()?;
+            let l = node.unrounded_layout();
+            let width = l.size.width
+                - l.padding.left
+                - l.padding.right
+                - l.border.left
+                - l.border.right
+                - l.scrollbar_size.width;
+            let broken_at = text.layout.layout_max_advance() / scale;
+            let wrong = text.layout.inline_boxes().is_empty()
+                && !text.layout.is_empty()
+                && width > 0.0
+                && broken_at.is_finite()
+                && (broken_at - width).abs() > 2.0;
+            if !wrong {
+                return None;
+            }
+            // As Blitz aligns it.
+            let alignment = match node.primary_styles()?.clone_text_align() {
+                TextAlignKeyword::Start => Alignment::Start,
+                TextAlignKeyword::Left | TextAlignKeyword::MozLeft => Alignment::Left,
+                TextAlignKeyword::Right | TextAlignKeyword::MozRight => Alignment::Right,
+                TextAlignKeyword::Center | TextAlignKeyword::MozCenter => Alignment::Center,
+                TextAlignKeyword::Justify => Alignment::Justify,
+                TextAlignKeyword::End => Alignment::End,
+            };
+            Some((id, width, alignment))
+        })
+        .collect();
+    for (id, width, alignment) in stale {
+        let Some(text) =
+            doc.get_node_mut(id).and_then(|n| n.element_data_mut()).and_then(|e| e.inline_layout_data.as_mut())
+        else {
+            continue;
+        };
+        text.layout.break_all_lines(Some(width * scale));
+        text.layout.align(alignment, AlignmentOptions { align_when_overflowing: false });
+    }
 }
 
 /// Whether an element is a block box in normal flow (not floated or taken out of it).
@@ -392,6 +451,14 @@ fn in_block_flow(node: &blitz_dom::Node) -> bool {
     matches!(styles.clone_position(), Position::Static | Position::Relative | Position::Sticky)
         && styles.clone_float() == Float::None
         && styles.clone_display() == style::values::specified::box_::Display::Block
+}
+
+/// Whether an element lays its children out as blocks, one under another at its full width.
+fn lays_out_blocks(node: &blitz_dom::Node) -> bool {
+    use style::values::specified::box_::{Display, DisplayInside};
+    let Some(display) = node.primary_styles().map(|s| s.clone_display()) else { return false };
+    matches!(display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot) && display != Display::Inline
+        || display == Display::TableCell
 }
 
 thread_local! {
@@ -405,9 +472,19 @@ fn relayout_stale_text(doc: &mut BaseDocument, mut resolve: impl FnMut(&mut Base
     if stale.is_empty() {
         return;
     }
+    // Everything in them is built again (boxes, text layout) from the styles as they are now:
+    // a stale layout can hold text shaped before its element had styles.
+    let all = style::selector_parser::RestyleDamage::from_bits_retain(0b0111_1111);
+    let mut todo: Vec<blitz_dom::NodeId> = stale.iter().map(|&(id, ..)| id).collect();
+    while let Some(id) = todo.pop() {
+        if let Some(node) = doc.get_node_mut(id) {
+            node.insert_damage(all);
+            todo.extend(node.children.iter().copied());
+        }
+    }
     for &(id, ..) in &stale {
         if let Some(node) = doc.get_node_mut(id) {
-            node.insert_damage(style::selector_parser::RestyleDamage::RELAYOUT);
+            node.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree());
         }
     }
     resolve(doc);
