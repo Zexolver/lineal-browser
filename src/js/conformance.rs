@@ -469,7 +469,9 @@ async fn run_page(engine: &Engine, html: &str, url: &url::Url, min_checks: usize
         {
             page.script_event(event);
         }
-        page.pass_script_time(last.elapsed().as_secs_f64() * 1000.0);
+        // At most the time one wait takes when all is well: a busy machine (tests and builds
+        // running at once) must not let page timers run ahead of answers already on their way.
+        page.pass_script_time((last.elapsed().as_secs_f64() * 1000.0).min(25.0));
         last = std::time::Instant::now();
     }
     page.settle_scripts(5000.0);
