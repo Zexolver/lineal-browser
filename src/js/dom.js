@@ -2950,10 +2950,89 @@
       pump();
       return [a, b];
     }
-    pipeThrough(transform) { const reader = this.getReader(), w = transform.writable.getWriter(); const pump = () => reader.read().then(({ value, done }) => (done ? w.close() : w.write(value).then(pump))); pump(); return transform.readable; }
+    // (A failure reaches whoever reads `transform.readable`; the pump itself has nobody to tell.)
+    pipeThrough(transform) { const reader = this.getReader(), w = transform.writable.getWriter(); const pump = () => reader.read().then(({ value, done }) => (done ? w.close() : w.write(value).then(pump))); pump().catch(() => {}); return transform.readable; }
     async *[Symbol.asyncIterator]() { const reader = this.getReader(); for (;;) { const { value, done } = await reader.read(); if (done) return; yield value; } }
   }
   const streamOf = (bytes) => new ReadableStream({ start(c) { if (bytes.length) c.enqueue(bytes); c.close(); } });
+  ReadableStream.prototype.pipeTo = function (destination) {
+    const reader = this.getReader(), writer = destination.getWriter();
+    const pump = () => reader.read().then(({ value, done }) => (done ? writer.close() : writer.write(value).then(pump)), (e) => { writer.abort(e); throw e; });
+    return pump().then(() => undefined);
+  };
+  ReadableStream.from = (iterable) => {
+    const it = (iterable[Symbol.asyncIterator] || iterable[Symbol.iterator]).call(iterable);
+    return new ReadableStream({ async pull(c) { const { value, done } = await it.next(); if (done) c.close(); else c.enqueue(value); } });
+  };
+  // A writable stream over a sink ({ write(chunk), close(), abort(reason) }); writes are taken
+  // one after another.
+  class WritableStream {
+    constructor(sink) {
+      this._sink = sink || {}; this.locked = false; this._queue = Promise.resolve(); this._state = "writable";
+      this._controller = { error: (e) => { this._state = "errored"; this._error = e; }, signal: new AbortController().signal };
+      if (this._sink.start) guarded(this._sink.start, this._sink, [this._controller]);
+    }
+    getWriter() {
+      if (this.locked) throw new TypeError("The stream is locked");
+      this.locked = true;
+      const stream = this;
+      let closed;
+      const closedPromise = new Promise((resolve, reject) => { closed = { resolve, reject }; });
+      closedPromise.catch(() => {});
+      const step = (fn) => (stream._queue = stream._queue.then(() => {
+        if (stream._state === "errored") throw stream._error;
+        return fn();
+      }));
+      return {
+        get desiredSize() { return stream._state === "writable" ? 1 : 0; },
+        ready: Promise.resolve(),
+        closed: closedPromise,
+        write(chunk) { if (stream._state !== "writable") return Promise.reject(new TypeError("The stream is not writable")); return step(() => stream._sink.write && stream._sink.write(chunk, stream._controller)); },
+        close() { const done = step(() => { stream._state = "closed"; return stream._sink.close && stream._sink.close(); }); done.then(closed.resolve, closed.reject); return done; },
+        abort(reason) { stream._state = "errored"; stream._error = reason; closed.reject(reason); return Promise.resolve(stream._sink.abort && stream._sink.abort(reason)); },
+        releaseLock() { stream.locked = false; },
+      };
+    }
+    close() { return this.getWriter().close(); }
+    abort(reason) { return this.getWriter().abort(reason); }
+  }
+  // A transform: what is written to `writable` comes out of `readable`, changed by
+  // `transform(chunk, controller)`; `flush(controller)` runs at the end.
+  class TransformStream {
+    constructor(transformer) {
+      transformer = transformer || {};
+      let out;
+      this.readable = new ReadableStream({ start(c) { out = c; } });
+      const controller = { enqueue: (chunk) => out.enqueue(chunk), error: (e) => out.error(e), terminate: () => out.close(), desiredSize: 1 };
+      if (transformer.start) guarded(transformer.start, transformer, [controller]);
+      this.writable = new WritableStream({
+        write: async (chunk) => { try { if (transformer.transform) await transformer.transform(chunk, controller); else controller.enqueue(chunk); } catch (e) { out.error(e); throw e; } },
+        close: async () => { try { if (transformer.flush) await transformer.flush(controller); out.close(); } catch (e) { out.error(e); throw e; } },
+        abort: (reason) => out.error(reason),
+      });
+    }
+  }
+  // Compression: the whole stream is gathered, then (de)compressed at once by Rust.
+  const compressionStream = (compress) => function (format) {
+    format = String(format);
+    if (!["gzip", "deflate", "deflate-raw"].includes(format)) throw new TypeError("Unsupported compression format '" + format + "'");
+    const chunks = [];
+    return new TransformStream({
+      transform(chunk) { if (!(chunk instanceof ArrayBuffer || ArrayBuffer.isView(chunk))) throw new TypeError("Only bytes can be (de)compressed"); chunks.push(new Uint8Array(toBytes(chunk))); },
+      flush(controller) {
+        let out;
+        try { out = binaryToBytes(host(OP.COMPRESS, format, compress, bytesToBinary(concat(chunks)))); } catch (e) { throw new TypeError(e.message); }
+        if (out.length) controller.enqueue(out);
+      },
+    });
+  };
+  const CompressionStream = compressionStream(true), DecompressionStream = compressionStream(false);
+  class TextDecoderStream extends TransformStream {
+    constructor(label, options) { const decoder = new TextDecoder(label, options); super({ transform(chunk, c) { const t = decoder.decode(chunk, { stream: true }); if (t) c.enqueue(t); }, flush(c) { const t = decoder.decode(); if (t) c.enqueue(t); } }); this.encoding = decoder.encoding; }
+  }
+  class TextEncoderStream extends TransformStream {
+    constructor() { const encoder = new TextEncoder(); super({ transform(chunk, c) { c.enqueue(encoder.encode(String(chunk))); } }); this.encoding = "utf-8"; }
+  }
 
   // ---- fetch --------------------------------------------------------------------------------
   class Headers {
@@ -3004,6 +3083,12 @@
       if (this.bodyUsed) return Promise.reject(new TypeError("The body has already been read"));
       this.bodyUsed = true;
       if (this._bytes === undefined && this._id !== undefined) { this._bytes = binaryToBytes(host(OP.FETCH_BYTES, this._id)); this._id = undefined; }
+      // A body made from a stream is read to its end first.
+      if (this._source) {
+        const reader = this._source.getReader(), parts = [];
+        const more = () => reader.read().then(({ value, done }) => { if (done) return concat(parts); parts.push(typeof value === "string" ? utf8Encode(value) : new Uint8Array(toBytes(value))); return more(); });
+        return more();
+      }
       return Promise.resolve(this._bytes || new Uint8Array(0));
     },
     text() {
@@ -3024,6 +3109,7 @@
     },
   };
   const bodyGetter = { configurable: true, get() {
+    if (this._source) return this._source;
     if (this._bytes === undefined && this._id === undefined) return null;
     if (!this._stream) { const self = this; this._stream = new ReadableStream({ start(c) { self._take().then((b) => { if (b.length) c.enqueue(b); c.close(); }, (e) => c.error(e)); } }); }
     return this._stream;
@@ -3035,7 +3121,8 @@
       this.statusText = init.statusText === undefined ? "" : String(init.statusText);
       this.headers = new Headers(init.headers);
       this.type = "default"; this.url = ""; this.redirected = false; this.bodyUsed = false;
-      const [bytes, type] = extractBody(body);
+      if (body instanceof ReadableStream) this._source = body;
+      const [bytes, type] = this._source ? [null, null] : extractBody(body);
       if (bytes) this._bytes = bytes;
       if (type && !this.headers.has("content-type")) this.headers.set("content-type", type);
     }
@@ -3355,7 +3442,7 @@
     Event, CustomEvent, ErrorEvent, PromiseRejectionEvent, MessageEvent, EventTarget, AbortController, AbortSignal, DOMException,
     CryptoKey, URL, URLSearchParams, TextEncoder, TextDecoder, MessageChannel, MessagePort,
     fetch, Headers, Request, Response, XMLHttpRequest, XMLHttpRequestUpload, FormData, Blob, File, FileReader, ReadableStream,
-    crypto, BroadcastChannel,
+    crypto, BroadcastChannel, WritableStream, TransformStream, CompressionStream, DecompressionStream, TextDecoderStream, TextEncoderStream,
   };
   let onerror = null;
   Object.defineProperty(global, "onerror", { configurable: true, get() { return onerror; }, set(f) { onerror = typeof f === "function" ? f : null; } });

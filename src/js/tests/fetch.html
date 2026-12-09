@@ -78,6 +78,18 @@ const fails = async (name, promise, kind) => { try { await promise; eq(name, "re
     const xe = await new Promise((resolve) => { const x = new XMLHttpRequest(); x.onerror = () => resolve("error:" + x.status); x.onload = () => resolve("load"); x.open("GET", OTHER + "/closed"); x.send(); });
     eq("XMLHttpRequest blocked by CORS", xe, "error:0");
 
+    // Streams: compression there and back, a transform, a Response made from a stream.
+    const original = new TextEncoder().encode("hello hello hello hello ".repeat(50));
+    const squeezed = new Uint8Array(await new Response(new Blob([original]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
+    const unsqueezed = new Uint8Array(await new Response(new Blob([squeezed]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+    const raw = await new Response(new Blob([original]).stream().pipeThrough(new CompressionStream("deflate-raw")).pipeThrough(new DecompressionStream("deflate-raw")).pipeThrough(new TextDecoderStream())).text();
+    const shout = new TransformStream({ transform(chunk, c) { c.enqueue(chunk.toUpperCase()); }, flush(c) { c.enqueue("!"); } });
+    const shouted = await new Response(ReadableStream.from(["a", "b"]).pipeThrough(shout)).text();
+    let broken = "";
+    await new Response(new Blob([new Uint8Array([1, 2, 3])]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer().catch((e) => { broken = e.name; });
+    eq("compression streams", [squeezed[0], squeezed[1], squeezed.length < original.length, unsqueezed.length, new TextDecoder().decode(unsqueezed) === new TextDecoder().decode(original), raw.length, shouted, broken],
+      [31, 139, true, original.length, true, original.length, "AB!", "TypeError"]);
+
     // WebSockets: open, text and bytes both ways, closed by the server and by the page, failing.
     const talk = await new Promise((resolve) => {
       const log = [], s = new WebSocket(SOCKETS + "/talk", ["other", "chat"]);

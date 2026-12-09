@@ -1945,6 +1945,7 @@ dependencies = [
  "cookie_store",
  "crossterm",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "httpdate",
  "icu_provider",

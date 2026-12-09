@@ -191,7 +191,7 @@ fn run_fetch_page(engine: &Engine, runtime: &tokio::runtime::Runtime) -> Vec<Str
     std::thread::spawn(move || test_server::sockets(sockets));
     let url = url::Url::parse(&format!("http://127.0.0.1:{main_port}/?other={other_port}&ws={socket_port}"))
         .expect("local URL");
-    runtime.block_on(run_page(engine, include_str!("tests/fetch.html"), &url, 43))
+    runtime.block_on(run_page(engine, include_str!("tests/fetch.html"), &url, 44))
 }
 
 /// A tiny HTTP server with the routes `tests/fetch.html` uses.

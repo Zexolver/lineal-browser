@@ -194,6 +194,8 @@ host_ops! {
     AES_GCM = 130,
     /// `(hash, key bytes, data bytes) -> mac bytes`: HMAC.
     HMAC = 131,
+    /// `(format, compress, bytes) -> bytes`: "gzip", "deflate" (zlib) or "deflate-raw".
+    COMPRESS = 132,
     /// `(name) -> text | null`: an IndexedDB database of the page's site, as idb.js wrote it.
     IDB_LOAD = 120,
     /// `(name, text | null)`: keeps (or forgets) one.
@@ -572,6 +574,39 @@ pub fn host_call(op: u32, args: &[Value]) -> Result<Value, String> {
             } else {
                 key.open_in_place(nonce, aad, &mut data).map_err(|_| "The data could not be decrypted")?
             };
+            return Ok(Value::Str(out.iter().map(|b| *b as char).collect()));
+        }
+        op::COMPRESS => {
+            use std::io::{Read, Write};
+            let data: Vec<u8> =
+                args.get(2).and_then(Value::str).unwrap_or("").chars().map(|c| c as u32 as u8).collect();
+            let format = args.first().and_then(Value::str).unwrap_or("");
+            let mut out = Vec::new();
+            let level = flate2::Compression::default();
+            let done = if args.get(1).is_some_and(Value::truthy) {
+                match format {
+                    "gzip" => flate2::write::GzEncoder::new(&mut out, level).write_all(&data),
+                    "deflate" => flate2::write::ZlibEncoder::new(&mut out, level).write_all(&data),
+                    "deflate-raw" => flate2::write::DeflateEncoder::new(&mut out, level).write_all(&data),
+                    other => return Err(format!("Unsupported compression format '{other}'")),
+                }
+            } else {
+                // Decompressed size is bounded, so a small bomb cannot take all the memory.
+                let limit = 256 * 1024 * 1024;
+                match format {
+                    "gzip" => {
+                        flate2::read::MultiGzDecoder::new(&data[..]).take(limit).read_to_end(&mut out).map(|_| ())
+                    }
+                    "deflate" => {
+                        flate2::read::ZlibDecoder::new(&data[..]).take(limit).read_to_end(&mut out).map(|_| ())
+                    }
+                    "deflate-raw" => {
+                        flate2::read::DeflateDecoder::new(&data[..]).take(limit).read_to_end(&mut out).map(|_| ())
+                    }
+                    other => return Err(format!("Unsupported compression format '{other}'")),
+                }
+            };
+            done.map_err(|e| format!("The data could not be (de)compressed: {e}"))?;
             return Ok(Value::Str(out.iter().map(|b| *b as char).collect()));
         }
         op::HMAC => {
