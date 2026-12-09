@@ -674,6 +674,31 @@
   });
 
   // ---- elements -----------------------------------------------------------------------------
+  // An element's scroll state: [scrollLeft, scrollTop, scrollWidth, scrollHeight, clientWidth,
+  // clientHeight, clientLeft, clientTop]. The root element's is the viewport's.
+  const scrollInfo = (el) => host(OP.SCROLL_INFO, el ? el[ID] : null).split(",").map(Number);
+  // `scroll` events: sent once per element after scripts scroll it (Blitz sends them for the user's).
+  const scrollPending = new Set();
+  const scrolled = (target) => {
+    if (scrollPending.has(target)) return;
+    scrollPending.add(target);
+    setTimeout(() => { scrollPending.delete(target); target.dispatchEvent(new Event("scroll", { bubbles: target === document })); }, 0);
+  };
+  const scrollElement = (el, x, y, relative) => {
+    const before = scrollInfo(el);
+    host(OP.SCROLL_TO, el ? el[ID] : null, x, y, relative);
+    const after = scrollInfo(el);
+    if (before[0] !== after[0] || before[1] !== after[1]) scrolled(!el || el === document.documentElement ? document : el);
+  };
+  // scrollTo(x, y) or scrollTo({ left, top }), the missing part staying where it is.
+  const scrollCall = (el, x, y, relative) => {
+    const now = scrollInfo(el);
+    let left, top;
+    if (typeof x === "object" && x !== null) { left = x.left; top = x.top; } else { left = x; top = y; }
+    left = left === undefined ? (relative ? 0 : now[0]) : Number(left) || 0;
+    top = top === undefined ? (relative ? 0 : now[1]) : Number(top) || 0;
+    scrollElement(el, left, top, relative);
+  };
   const rect = (el) => {
     const [x, y, width, height] = host(OP.RECT, el[ID]).split(",").map(Number);
     return { x, y, width, height, left: x, top: y, right: x + width, bottom: y + height, toJSON() { return { x, y, width, height }; } };
@@ -802,16 +827,40 @@
     insertAdjacentText(where, text) { this.insertAdjacentElement(where, document.createTextNode(text)); }
     getBoundingClientRect() { return rect(this); }
     getClientRects() { const r = rect(this); return r.width || r.height ? [r] : []; }
-    get clientWidth() { return rect(this).width; }
-    get clientHeight() { return rect(this).height; }
-    get clientLeft() { return 0; }
-    get clientTop() { return 0; }
-    get scrollWidth() { return rect(this).width; }
-    get scrollHeight() { return rect(this).height; }
-    get scrollTop() { return 0; } set scrollTop(v) {}
-    get scrollLeft() { return 0; } set scrollLeft(v) {}
-    scrollIntoView() {}
-    scroll() {} scrollTo() {} scrollBy() {}
+    // Scrolling (CSSOM View): sizes and offsets from the layout, and scrolls done by Blitz.
+    get clientWidth() { return scrollInfo(this)[4]; }
+    get clientHeight() { return scrollInfo(this)[5]; }
+    get clientLeft() { return scrollInfo(this)[6]; }
+    get clientTop() { return scrollInfo(this)[7]; }
+    get scrollWidth() { return scrollInfo(this)[2]; }
+    get scrollHeight() { return scrollInfo(this)[3]; }
+    get scrollTop() { return scrollInfo(this)[1]; }
+    set scrollTop(v) { scrollElement(this, scrollInfo(this)[0], Number(v) || 0, false); }
+    get scrollLeft() { return scrollInfo(this)[0]; }
+    set scrollLeft(v) { scrollElement(this, Number(v) || 0, scrollInfo(this)[1], false); }
+    scrollIntoView(arg) {
+      const o = typeof arg === "object" && arg !== null ? arg : { block: arg === false ? "end" : "start" };
+      const block = o.block || "start", inline = o.inline || "nearest";
+      // Scrollable ancestors first, innermost out, then the page itself (Blitz's part).
+      const along = (start, size, view, now, where) => {
+        if (where === "nearest") return start < 0 ? now + start : start + size > view ? now + start + size - view : now;
+        return now + start - (where === "end" ? view - size : where === "center" ? (view - size) / 2 : 0);
+      };
+      for (let box = this.parentElement; box && box !== document.documentElement && box !== document.body; box = box.parentElement) {
+        const info = scrollInfo(box);
+        if (info[3] <= info[5] && info[2] <= info[4]) continue;
+        const me = rect(this), them = rect(box);
+        const top = along(me.top - them.top - info[7], me.height, info[5], info[1], block);
+        const left = along(me.left - them.left - info[6], me.width, info[4], info[0], inline);
+        scrollElement(box, left, top, false);
+      }
+      const before = host(OP.SCROLL_INFO, null);
+      host(OP.SCROLL_INTO_VIEW, this[ID], block, inline);
+      if (host(OP.SCROLL_INFO, null) !== before) scrolled(document);
+    }
+    scroll(x, y) { scrollCall(this, x, y, false); }
+    scrollTo(x, y) { scrollCall(this, x, y, false); }
+    scrollBy(x, y) { scrollCall(this, x, y, true); }
     setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; }
     getAnimations() { return (this._animations || []).filter((a) => a.playState !== "idle" && (a.playState !== "finished" || a._filled)); }
     animate(keyframes, options) {
@@ -1966,6 +2015,14 @@
     theSelection.collapse(n, o);
   };
   const userEvent = (target, type, init) => {
+    // The user scrolled: an element, or (at the root element) the page, which tells the document.
+    if (type === "scroll") {
+      const at = target === document.documentElement ? document : target;
+      const event = new Event("scroll", { bubbles: at === document });
+      event.isTrusted = true;
+      at.dispatchEvent(event);
+      return true;
+    }
     const Cls = /^(click|dblclick|mouse|contextmenu)/.test(type) ? MouseEvent : /^pointer/.test(type) ? PointerEvent : /^key/.test(type) ? KeyboardEvent : type === "input" ? InputEvent : Event;
     const event = new Cls(type, Object.assign({ bubbles: !/^(mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), cancelable: type !== "input", composed: true, view: global }, init));
     event.isTrusted = true;
@@ -3759,7 +3816,8 @@
       getComputedStyle: (el, pseudo) => computed(el, pseudo),
       matchMedia: mediaList,
       getSelection: () => selection,
-      scrollTo() {}, scroll() {}, scrollBy() {}, focus() {}, blur() {}, close() {}, stop() {}, print() {},
+      scrollTo(x, y) { scrollCall(null, x, y, false); }, scroll(x, y) { scrollCall(null, x, y, false); }, scrollBy(x, y) { scrollCall(null, x, y, true); },
+      focus() {}, blur() {}, close() {}, stop() {}, print() {},
       alert(m) { host(OP.CONSOLE, "info", "alert: " + m); }, confirm() { return false; }, prompt() { return null; },
       open() { return null; }, postMessage(data) { setTimeout(() => global.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: global.origin, source: global })), 0); },
       UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, WebSocket, CloseEvent, Selection, StaticRange,

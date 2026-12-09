@@ -431,6 +431,18 @@ section("crypto", () => {
 });
 
 section("smaller things", () => {
+  // A scroll container: sizes, scrolling it, and the scroll event.
+  const scroller = document.createElement("div"); scroller.style.cssText = "height: 64px; overflow-y: auto; border-top: 2px solid red";
+  scroller.innerHTML = "<div style='height: 400px'>tall</div><p id='deep'>deep</p>"; document.body.appendChild(scroller);
+  const scrolls = (window.__scrolls = []);
+  scroller.addEventListener("scroll", () => scrolls.push("scroll " + scroller.scrollTop));
+  const sizes0 = [scroller.clientHeight, scroller.scrollHeight > 400, scroller.scrollTop, scroller.clientTop];
+  scroller.scrollTop = 100;
+  const after = scroller.scrollTop;
+  scroller.scrollBy(0, 50); scroller.scrollTo({ top: 10000 });
+  const bottom = scroller.scrollTop === scroller.scrollHeight - scroller.clientHeight;
+  scroller.scrollTop = 0; scroller.querySelector("#deep").scrollIntoView();
+  eq("scrolling an element", [sizes0, after, bottom, scroller.scrollTop > 300], [[64, true, 0, 2], 100, true, true]);
   // A canvas: nothing is drawn, but nothing breaks.
   const canvas = document.createElement("canvas"), c2d = canvas.getContext("2d");
   c2d.font = "20px monospace"; c2d.fillRect(0, 0, 10, 10); c2d.save(); c2d.fillStyle = "red"; c2d.restore();
@@ -568,6 +580,7 @@ setTimeout(() => {
     "double speed finished", "finish event", "finish() finished 5000", "finished promise true", "held paused 25 0.75", "midway running true true",
     "onfinish finished opacity=1 transform=none at 60", "starts running opacity= listed=true", "the page's own height stays 2px",
   ]);
+  eq("scroll events, one per element per task", window.__scrolls.length, 1);
   eq("sounds end", window.__sounds.sort(), ["buffer ended", "decoded true", "element ended true", "play resolved"]);
   eq("SHA-256 of 'abc'", window.__sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   eq("PBKDF2", [window.__pbkdf2, window.__nokey], ["ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43", "NotSupportedError"]);

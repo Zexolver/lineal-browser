@@ -699,7 +699,7 @@ impl blitz_dom::EventHandler for ScriptEvents<'_> {
                 )
             }
             D::Input(input) => format!("{{data:{}}}", crate::script::json_string(&input.value)),
-            D::Focus(_) | D::Blur(_) | D::FocusIn(_) | D::FocusOut(_) => "{}".to_string(),
+            D::Focus(_) | D::Blur(_) | D::FocusIn(_) | D::FocusOut(_) | D::Scroll(_) => "{}".to_string(),
             // Pointer moves, wheel and the rest: nothing scripts on these sites need yet.
             _ => return,
         };

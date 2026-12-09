@@ -413,6 +413,74 @@ impl js::Host for PageHost<'_> {
                     None => Value::Str("0,0,0,0".into()),
                 }
             }
+            op::SCROLL_INFO => {
+                self.fresh_layout();
+                let text = match args.first().and_then(Value::num).and_then(node_id) {
+                    Some(id) if self.doc.try_root_element().map(|r| r.id) != Some(id) => {
+                        let node = self.node(id)?;
+                        let (layout, scroll) = (node.final_layout(), node.scroll_offset());
+                        format!(
+                            "{},{},{},{},{},{},{},{}",
+                            scroll.x,
+                            scroll.y,
+                            node.scroll_width(),
+                            node.scroll_height(),
+                            node.client_width(),
+                            node.client_height(),
+                            layout.border.left,
+                            layout.border.top
+                        )
+                    }
+                    // The root element and the viewport: the document scrolls in the window.
+                    _ => {
+                        let scroll = self.doc.viewport_scroll();
+                        let (w, h) = self.doc.viewport().window_size;
+                        let scale = self.doc.viewport().scale_f64();
+                        let (w, h) = (w as f64 / scale, h as f64 / scale);
+                        let root = self.doc.try_root_element();
+                        let (sw, sh) = root.map_or((w, h), |r| (r.scroll_width() as f64, r.scroll_height() as f64));
+                        format!("{},{},{},{},{},{},0,0", scroll.x, scroll.y, sw.max(w), sh.max(h), w, h)
+                    }
+                };
+                Value::Str(text)
+            }
+            op::SCROLL_TO => {
+                self.fresh_layout();
+                let x = args.get(1).and_then(Value::num).unwrap_or(0.0);
+                let y = args.get(2).and_then(Value::num).unwrap_or(0.0);
+                let relative = args.get(3).is_some_and(Value::truthy);
+                let root = self.doc.try_root_element().map(|r| r.id);
+                match args.first().and_then(Value::num).and_then(node_id).filter(|id| Some(*id) != root) {
+                    Some(id) => {
+                        self.node(id)?;
+                        let instant = blitz_dom::ScrollBehavior::Instant;
+                        if relative {
+                            self.doc.scroll_by(id, x, y, instant)
+                        } else {
+                            self.doc.scroll_to(id, x, y, instant)
+                        }
+                    }
+                    None => {
+                        let now = self.doc.viewport_scroll();
+                        let (dx, dy) = if relative { (x, y) } else { (x - now.x, y - now.y) };
+                        self.doc.scroll_viewport_by(dx, dy);
+                    }
+                }
+                Value::Undefined
+            }
+            op::SCROLL_INTO_VIEW => {
+                let id = id_arg(args, 0)?;
+                self.node(id)?;
+                self.fresh_layout();
+                let position = |i: usize| match args.get(i).and_then(Value::str) {
+                    Some("center") => blitz_dom::ScrollLogicalPosition::Center,
+                    Some("end") => blitz_dom::ScrollLogicalPosition::End,
+                    Some("nearest") => blitz_dom::ScrollLogicalPosition::Nearest,
+                    _ => blitz_dom::ScrollLogicalPosition::Start,
+                };
+                self.doc.scroll_into_view(id, blitz_dom::ScrollBehavior::Instant, position(1), position(2));
+                Value::Undefined
+            }
             op::COMPUTED_STYLE => {
                 let (id, name) = (id_arg(args, 0)?, str_arg(args, 1)?);
                 self.node(id)?;

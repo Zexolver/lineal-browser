@@ -156,6 +156,14 @@ host_ops! {
     SET_CHECKED = 63,
     /// `(id, property) -> computed value as CSS text` ("" if it has none).
     COMPUTED_STYLE = 57,
+    /// `(id | null) -> "scrollLeft,scrollTop,scrollWidth,scrollHeight,clientWidth,clientHeight,clientLeft,clientTop"`
+    /// for an element, or (null) for the viewport.
+    SCROLL_INFO = 58,
+    /// `(id | null, x, y, relative)`: scrolls an element (null: the viewport) to, or by, x and y.
+    SCROLL_TO = 59,
+    /// `(id, block, inline)`: scrolls whatever needs scrolling to show the element; each of
+    /// "start", "center", "end", "nearest".
+    SCROLL_INTO_VIEW = 68,
     /// `(id)`: gives an element the keyboard focus; `BLUR()` takes it away.
     FOCUS = 64,
     BLUR = 65,
