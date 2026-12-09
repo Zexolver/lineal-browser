@@ -87,6 +87,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(grid) => blit(f.buffer_mut(), grid, content),
         None => f.buffer_mut().set_style(content, style([0, 0, 0], [255, 255, 255])),
     }
+    draw_selection(f.buffer_mut(), app.selection, content);
     draw_scrollbar(f.buffer_mut(), app, content);
     draw_status(f.buffer_mut(), app, content);
     if let Some(pos) = cursor {
@@ -191,6 +192,30 @@ fn draw_toolbar(buf: &mut Buffer, app: &mut App, area: Rect) -> Option<Position>
         left -= used.min(left);
     }
     None
+}
+
+/// Shows the text selected with the mouse in reverse (Select All shows it all so).
+fn draw_selection(buf: &mut Buffer, selection: Option<crate::app::Selection>, area: Rect) {
+    use crate::app::Selection;
+    let (from, to) = match selection {
+        None => return,
+        Some(Selection::All) => ((0, 0), (area.width as usize - 1, area.height as usize - 1)),
+        Some(Selection::Cells(a, b)) => {
+            if (a.1, a.0) <= (b.1, b.0) {
+                (a, b)
+            } else {
+                (b, a)
+            }
+        }
+    };
+    for row in from.1..=to.1.min(area.height as usize - 1) {
+        let (c0, c1) =
+            (if row == from.1 { from.0 } else { 0 }, if row == to.1 { to.0 } else { area.width as usize - 1 });
+        for col in c0..=c1.min(area.width as usize - 1) {
+            let cell = &mut buf[(area.x + col as u16, area.y + row as u16)];
+            cell.modifier.toggle(Modifier::REVERSED);
+        }
+    }
 }
 
 /// Copies the painted page into the terminal buffer.

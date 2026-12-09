@@ -6,7 +6,9 @@ use crate::net::{Document, escape};
 
 pub const KEYS: &[(&str, &str)] = &[
     ("Ctrl-L, Alt-D, F6", "Edit the address (type a URL or a search)"),
-    ("Mouse", "Click links, buttons and fields; wheel to scroll"),
+    ("Mouse", "Click links, buttons and fields; wheel to scroll; drag to select text"),
+    ("Ctrl-C", "Copy the selected text (with nothing selected: quit)"),
+    ("Ctrl-A", "Select the whole page (outside text fields)"),
     ("Tab / Shift-Tab", "Move between links and form fields"),
     ("Enter", "Follow the focused link / press the focused button"),
     ("↑ ↓, PgUp PgDn, Space", "Scroll"),
@@ -15,7 +17,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("F5, Ctrl-R", "Reload"),
     ("Esc", "Stop loading, leave a text field"),
     ("F1", "This help"),
-    ("Ctrl-Q, Ctrl-C", "Quit (asks first: y or Enter to quit)"),
+    ("Ctrl-Q", "Quit (asks first: y or Enter to quit)"),
 ];
 
 const STYLE: &str = r#"

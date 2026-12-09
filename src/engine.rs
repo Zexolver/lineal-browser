@@ -749,6 +749,56 @@ impl Page {
         self.script.as_ref().map(|s| s.errors.as_slice()).unwrap_or(&[])
     }
 
+    /// The page's text as a reader sees it, roughly as `innerText` gives it: hidden elements,
+    /// scripts and styles left out, each block on lines of its own (for Select All).
+    pub fn all_text(&self) -> String {
+        fn walk(doc: &BaseDocument, id: blitz_dom::NodeId, out: &mut String) {
+            let Some(node) = doc.get_node(id) else { return };
+            match &node.data {
+                blitz_dom::NodeData::Text(t) => out.push_str(&t.content),
+                blitz_dom::NodeData::Element(el) => {
+                    if matches!(&*el.name.local, "script" | "style" | "noscript" | "template" | "head" | "title") {
+                        return;
+                    }
+                    let Some(styles) = node.primary_styles() else { return };
+                    use style::values::specified::box_::{Display, DisplayOutside};
+                    let display = styles.clone_display();
+                    if display == Display::None {
+                        return;
+                    }
+                    let block = display.outside() == DisplayOutside::Block || &*el.name.local == "br";
+                    if block && !out.ends_with('\n') && !out.is_empty() {
+                        out.push('\n');
+                    }
+                    for &child in &node.children {
+                        walk(doc, child, out);
+                    }
+                    if block && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                _ => {
+                    for &child in &node.children {
+                        walk(doc, child, out);
+                    }
+                }
+            }
+        }
+        let mut out = String::new();
+        walk(&self.doc, self.doc.root_node().id, &mut out);
+        // Runs of spaces as one, as the page shows them; at most one blank line in a row.
+        let lines: Vec<String> = out.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        let mut text = String::new();
+        for line in lines {
+            if line.is_empty() && (text.is_empty() || text.ends_with("\n\n")) {
+                continue;
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
+        text.trim_end().to_string()
+    }
+
     pub fn title(&self) -> String {
         self.doc
             .find_title_node()

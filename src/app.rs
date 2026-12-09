@@ -44,6 +44,12 @@ struct Entry {
     doc: Option<Rc<Document>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Selection {
+    Cells((usize, usize), (usize, usize)),
+    All,
+}
+
 pub enum Mode {
     Normal,
     /// Editing the address bar.
@@ -116,6 +122,11 @@ pub struct App {
     pub quit: bool,
     /// Asked "Quit Lineal?" and waiting for the answer (the next key).
     pub confirm_quit: bool,
+    /// Text selected on screen with the mouse (page cells, where the drag started and where it
+    /// is now), or the whole page (Ctrl+A).
+    pub selection: Option<Selection>,
+    /// Where a press on the page started, while the button is down.
+    drag_from: Option<(usize, usize)>,
     /// Text to put on the system clipboard (the terminal does it; see `lib.rs`).
     pub clipboard: Option<String>,
     /// Content area on screen: x, y, columns, rows.
@@ -155,6 +166,8 @@ impl App {
             hover: None,
             quit: false,
             confirm_quit: false,
+            selection: None,
+            drag_from: None,
             clipboard: None,
             viewport: (0, 0, 80, 24),
             toolbar: Toolbar::default(),
@@ -211,6 +224,7 @@ impl App {
     // ---- navigation -----------------------------------------------------------------------
 
     pub fn navigate(&mut self, req: Request) {
+        self.selection = None;
         self.load(req, true, None);
     }
 
@@ -342,6 +356,7 @@ impl App {
         if i == self.current || i >= self.tabs.len() {
             return;
         }
+        self.selection = None;
         let shown = self.take_state();
         self.tabs[self.current] = Some(shown);
         let next = self.tabs[i].take().unwrap_or_default();
@@ -688,6 +703,7 @@ impl App {
         let cell = self.page_cell(m.column, m.row);
         match m.kind {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                self.selection = None;
                 let lines = if m.kind == MouseEventKind::ScrollDown { 3.0 } else { -3.0 };
                 if let Some(p) = &mut self.page {
                     match cell {
@@ -719,8 +735,16 @@ impl App {
                     self.new_tab(Request::get(Url::parse("about:home").expect("static URL")), true);
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let (Some(from), Some(to)) = (self.drag_from, cell) {
+                    self.selection = Some(Selection::Cells(from, to));
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => self.drag_from = None,
             MouseEventKind::Down(MouseButton::Left) => {
+                self.selection = None;
                 if let Some((c, r)) = cell {
+                    self.drag_from = Some((c, r));
                     self.mode = Mode::Normal;
                     if let Some(p) = &mut self.page {
                         p.click(c, r);
@@ -760,6 +784,23 @@ impl App {
         }
     }
 
+    /// Puts the selected text on the clipboard (through the terminal, as a copy button does).
+    fn copy_selection(&mut self) {
+        let text = match self.selection.take() {
+            Some(Selection::All) => self.page.as_ref().map(|p| p.all_text()),
+            Some(Selection::Cells(from, to)) => self.grid.as_ref().map(|g| g.text_between(from, to)),
+            None => None,
+        }
+        .unwrap_or_default();
+        self.dirty = true;
+        if text.trim().is_empty() {
+            return self.message("Nothing to copy there");
+        }
+        let n = text.chars().count();
+        self.clipboard = Some(text);
+        self.message(format!("Copied {n} characters"));
+    }
+
     /// Quitting by a key asks first (Ctrl+C is easy to press by accident); asked again, it quits.
     fn ask_quit(&mut self) {
         if self.confirm_quit {
@@ -781,6 +822,10 @@ impl App {
                 self.quit = true;
             }
             return;
+        }
+        // Ctrl+C copies what is selected; with nothing selected it is the quit key.
+        if ctrl && key.code == KeyCode::Char('c') && self.selection.is_some() {
+            return self.copy_selection();
         }
         // Browser-wide shortcuts work everywhere.
         match key.code {
@@ -858,6 +903,11 @@ impl App {
         }
         let rows = self.viewport.3 as f64;
         let moves_focus = matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
+        if ctrl && key.code == KeyCode::Char('a') {
+            self.selection = Some(Selection::All);
+            return;
+        }
+        self.selection = None;
         match key.code {
             KeyCode::Char('c') if ctrl => self.ask_quit(),
             KeyCode::Tab => {
@@ -1030,6 +1080,44 @@ mod tests {
         app.on_event(ctrl_c());
         app.on_event(ctrl_c());
         assert!(app.quit, "Ctrl+C twice quits");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dragging_selects_text_and_ctrl_c_copies_it() {
+        use crossterm::event::{KeyEvent, KeyModifiers, MouseEvent};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = crate::net::client(
+            crate::profile::Profile::ephemeral().cookie_jar("default").unwrap(),
+            std::sync::Arc::new(crate::cache::HttpCache::disabled()),
+            std::sync::Arc::new(crate::blocker::Blocker::disabled()),
+        )
+        .unwrap();
+        let mut app = App::new(client, tx, pages::DEFAULT_SEARCH.to_owned(), None);
+        app.set_viewport(0, 2, 80, 20);
+        app.navigate(Request::get(Url::parse("about:home").unwrap()));
+        app.on_msg(rx.recv().await.unwrap());
+        let text = app.grid().unwrap().text();
+        let (row, line) = text.lines().enumerate().find(|(_, l)| l.trim() == "Lineal").expect("the heading");
+        let col = line.find("Lineal").unwrap();
+        let mouse = |kind, c: usize| {
+            Event::Mouse(MouseEvent { kind, column: c as u16, row: row as u16 + 2, modifiers: KeyModifiers::NONE })
+        };
+        app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), col));
+        app.on_event(mouse(MouseEventKind::Drag(MouseButton::Left), col + 3));
+        app.on_event(mouse(MouseEventKind::Drag(MouseButton::Left), col + 5));
+        app.on_event(mouse(MouseEventKind::Up(MouseButton::Left), col + 5));
+        let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        app.on_event(ctrl('c'));
+        assert_eq!(app.clipboard.take().as_deref(), Some("Lineal"));
+        assert!(!app.confirm_quit, "copying is not quitting");
+        // Select All takes the whole page, as text.
+        app.on_event(ctrl('a'));
+        app.on_event(ctrl('c'));
+        let all = app.clipboard.take().unwrap();
+        assert!(all.starts_with("Lineal\nA lightweight web browser") && all.contains("Hacker News"), "{all}");
+        // With nothing selected, Ctrl+C is the quit key again.
+        app.on_event(ctrl('c'));
+        assert!(app.confirm_quit);
     }
 
     /// Tabs keep their own address and history, background loads land in their own tab, and

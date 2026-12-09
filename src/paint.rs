@@ -79,6 +79,29 @@ impl Grid {
         &self.cells[row * self.cols + col]
     }
 
+    /// The text between two cells (in reading order, both included), one line per row; the
+    /// blocks and lines that draw shapes count as blanks.
+    pub fn text_between(&self, from: (usize, usize), to: (usize, usize)) -> String {
+        let (from, to) = if (from.1, from.0) <= (to.1, to.0) { (from, to) } else { (to, from) };
+        let mut lines = Vec::new();
+        for row in from.1..=to.1.min(self.rows.saturating_sub(1)) {
+            let (c0, c1) = (if row == from.1 { from.0 } else { 0 }, if row == to.1 { to.0 } else { self.cols - 1 });
+            let mut line = String::new();
+            let mut skip = false;
+            for col in c0..=c1.min(self.cols - 1) {
+                let cell = self.get(col, row);
+                if std::mem::take(&mut skip) {
+                    continue;
+                }
+                skip = crate::idfont::cells(cell.ch) == 2;
+                let shape = matches!(cell.ch, '\u{2580}'..='\u{259f}' | '\u{2500}'..='\u{257f}');
+                if shape { line.push(' ') } else { line += &cell.symbol() }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        lines.join("\n")
+    }
+
     /// The visible text, one line per row (for `--dump`).
     pub fn text(&self) -> String {
         let mut s = String::new();
