@@ -232,9 +232,9 @@ pub fn run_cli(engine: Option<js::Engine>) -> ExitCode {
         }
     };
     let result = match args.output {
-        Output::Browser => {
-            runtime.block_on(run(req, search, profile, &container, args.blocking, engine, args.js.clone())).map_err(|e| e.to_string())
-        }
+        Output::Browser => runtime
+            .block_on(run(req, search, profile, &container, args.blocking, engine, args.js.clone()))
+            .map_err(|e| e.to_string()),
         _ => runtime.block_on(dump(req, &search, &args, profile, &container, engine)),
     };
     match result {
