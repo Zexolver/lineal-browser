@@ -1226,6 +1226,7 @@
   exported.HTMLImageElement = tag("img", () => {
     class HTMLImageElement extends HTMLElement {
       get complete() { return true; }
+      get currentSrc() { return this.hasAttribute("src") ? this.src : ""; }
       get naturalWidth() { return Number(this.getAttribute("width")) || 0; }
       get naturalHeight() { return Number(this.getAttribute("height")) || 0; }
       get width() { return Number(this.getAttribute("width")) || this.offsetWidth; } set width(v) { this.setAttribute("width", v); }

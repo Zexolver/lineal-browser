@@ -474,7 +474,9 @@ section("smaller things", () => {
   eq("Notification", [Notification.permission, typeof Notification.requestPermission], ["denied", "function"]);
   const img = new Image(3, 4);
   eq("Image", [img instanceof HTMLImageElement, img.width, img.localName], [true, 3, "img"]);
+  eq("Image currentSrc without src", img.currentSrc, "");
   window.__img = "no load yet"; img.onload = () => { window.__img = "loaded"; }; img.src = "/x.png";
+  eq("Image currentSrc", img.currentSrc.endsWith("/x.png"), true);
   const parsed = new DOMParser().parseFromString("<title>T</title><p id='p' class='c'>x <b>y</b></p>", "text/html");
   eq("DOMParser", [parsed.title, parsed.querySelector("#p").textContent, parsed.getElementById("p").className, parsed.querySelectorAll("b").length], ["T", "x y", "c", 1]);
   eq("XMLSerializer", new XMLSerializer().serializeToString(parsed.querySelector("b")), "<b>y</b>");
