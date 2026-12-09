@@ -1787,7 +1787,16 @@
     getSelection() { return global.getSelection(); }
     elementFromPoint() { return null; }
     elementsFromPoint() { return []; }
-    execCommand() { return false; }
+    // Only "copy" does anything: the selected text (or a text field's) goes to the clipboard.
+    execCommand(command) {
+      if (String(command).toLowerCase() !== "copy" || !activated()) return false;
+      const field = internal.active && /^(input|textarea)$/.test(internal.active._name) ? internal.active : null;
+      const text = field ? field.value.slice(field.selectionStart ?? 0, field.selectionEnd ?? field.value.length) || field.value : theSelection.toString();
+      host(OP.CLIPBOARD, text);
+      return true;
+    }
+    queryCommandSupported(command) { return String(command).toLowerCase() === "copy"; }
+    queryCommandEnabled(command) { return String(command).toLowerCase() === "copy"; }
     open() { return this; } close() {} write() {} writeln() {}
   }
   handlerProps(Document.prototype);
@@ -1834,6 +1843,15 @@
     }
     return host;
   };
+  class ClipboardItem {
+    constructor(items) { this._items = items || {}; this.types = Object.keys(this._items); this.presentationStyle = "unspecified"; }
+    async getType(type) {
+      if (!(type in this._items)) throw new DOMException("No " + type + " in this item", "NotFoundError");
+      const v = await this._items[type];
+      return v instanceof Blob ? v : new Blob([String(v)], { type });
+    }
+    static supports(type) { return type === "text/plain"; }
+  }
   class StaticRange {
     constructor(init) { this.startContainer = init.startContainer; this.startOffset = init.startOffset; this.endContainer = init.endContainer; this.endOffset = init.endOffset; }
     get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
@@ -2015,7 +2033,11 @@
     const [n, o] = endOf(target.nodeType === 1 ? target : host);
     theSelection.collapse(n, o);
   };
+  // Transient user activation: what clicks and key presses allow for a few seconds (copying).
+  let lastActivation = -Infinity;
+  const activated = () => host(OP.NOW) - lastActivation < 5000;
   const userEvent = (target, type, init) => {
+    if (/^(click|mousedown|mouseup|pointerdown|pointerup|keydown|keyup)$/.test(type)) lastActivation = host(OP.NOW);
     // The user scrolled: an element, or (at the root element) the page, which tells the document.
     if (type === "scroll") {
       const at = target === document.documentElement ? document : target;
@@ -2147,7 +2169,22 @@
     language: "en-US", languages: ["en-US", "en"], onLine: true, cookieEnabled: true, hardwareConcurrency: 2, maxTouchPoints: 0,
     doNotTrack: "1", webdriver: false, pdfViewerEnabled: false, plugins: [], mimeTypes: [],
     sendBeacon() { return true; },
-    clipboard: { writeText() { return Promise.reject(new DOMException("Clipboard is not available", "NotAllowedError")); }, readText() { return Promise.reject(new DOMException("Clipboard is not available", "NotAllowedError")); } },
+    // Writing goes to the terminal's clipboard, and only just after the user did something (as
+    // browsers require); reading isn't possible from here.
+    clipboard: {
+      writeText(text) {
+        if (!activated()) return Promise.reject(new DOMException("Writing to the clipboard needs a click or key press first", "NotAllowedError"));
+        host(OP.CLIPBOARD, String(text));
+        return Promise.resolve();
+      },
+      async write(items) {
+        for (const item of items) if (item.types.includes("text/plain")) return navigator.clipboard.writeText(await (await item.getType("text/plain")).text());
+        throw new DOMException("Only text can be copied here", "NotAllowedError");
+      },
+      readText() { return Promise.reject(new DOMException("Reading the clipboard is not possible here", "NotAllowedError")); },
+      read() { return Promise.reject(new DOMException("Reading the clipboard is not possible here", "NotAllowedError")); },
+    },
+    get userActivation() { return { isActive: activated(), hasBeenActive: lastActivation > -Infinity }; },
     permissions: { query() { return Promise.resolve({ state: "denied", addEventListener() {} }); } },
   };
   const mediaList = (query) => {
@@ -3864,7 +3901,7 @@
       focus() {}, blur() {}, close() {}, stop() {}, print() {},
       alert(m) { host(OP.CONSOLE, "info", "alert: " + m); }, confirm() { return false; }, prompt() { return null; },
       open() { return null; }, postMessage(data) { setTimeout(() => global.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: global.origin, source: global })), 0); },
-      UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, WebSocket, CloseEvent, Selection, StaticRange,
+      UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, WebSocket, CloseEvent, Selection, StaticRange, ClipboardItem,
       AudioContext, OfflineAudioContext, BaseAudioContext, AudioNode, AudioParam, AudioBuffer, webkitAudioContext: AudioContext,
       CanvasRenderingContext2D, ImageData, OffscreenCanvas,
       PopStateEvent, HashChangeEvent, TransitionEvent, AnimationEvent, Animation, KeyframeEffect, AnimationPlaybackEvent, MutationObserver, Worker,

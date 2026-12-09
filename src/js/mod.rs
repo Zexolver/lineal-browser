@@ -169,6 +169,8 @@ host_ops! {
     BLUR = 65,
     /// `(bool)`: whether the event Rust just had dispatched may still do its usual thing.
     EVENT_RESULT = 66,
+    /// `(text)`: put on the system clipboard (the terminal's, through OSC 52).
+    CLIPBOARD = 69,
     /// `(text node | element | null, offset)`: where the caret is, in an editable element that
     /// has the focus (an element: at its start). Null: no caret to show.
     CARET = 67,

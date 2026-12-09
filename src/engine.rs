@@ -261,6 +261,11 @@ impl Page {
         }
     }
 
+    /// Text the page's scripts copied to the clipboard (taken, not kept).
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.script.as_mut().and_then(|s| s.take_clipboard())
+    }
+
     /// How many WebSockets the page's scripts have open.
     pub fn live_sockets(&self) -> usize {
         self.script.as_ref().map_or(0, |s| s.live_sockets())
@@ -1581,6 +1586,26 @@ mod script_input_tests {
         page.scroll_by(5.0);
         page.run_script("report()");
         assert_eq!(said(), [format!("pane at {}", 5.0 * CELL_H)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_copy_button_copies_and_a_script_alone_cannot() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let html = r#"<!doctype html><body style="margin:0">
+            <button id="copy" style="width:200px;height:32px">Copy</button>
+            <script>
+            navigator.clipboard.writeText("sneaky").catch((e) => console.log("unasked: " + e.name));
+            document.getElementById("copy").addEventListener("click", () => navigator.clipboard.writeText("git clone x").then(() => console.log("copied")));
+            </script>"#;
+        let mut page = page_of(tx, html);
+        page.paint();
+        assert_eq!(page.take_clipboard(), None);
+        page.click(2, 0);
+        page.run_script("0");
+        assert_eq!(page.take_clipboard().as_deref(), Some("git clone x"));
+        let mut lines = said();
+        lines.sort();
+        assert_eq!(lines, ["copied", "unasked: NotAllowedError"]);
     }
 
     #[tokio::test(flavor = "current_thread")]

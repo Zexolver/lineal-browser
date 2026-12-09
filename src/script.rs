@@ -53,6 +53,8 @@ struct State {
     wasm: Option<Box<crate::wasm::Wasm>>,
     /// Where the caret is in an element the page edits (see `CARET`).
     caret: Option<(NodeId, usize)>,
+    /// Text the page copied, for the browser to put on the clipboard.
+    clipboard: Option<String>,
 }
 
 /// Something a page's scripts did to the session history.
@@ -548,6 +550,10 @@ impl js::Host for PageHost<'_> {
                 self.doc.clear_focus();
                 Value::Undefined
             }
+            op::CLIPBOARD => {
+                self.state.clipboard = Some(str_arg(args, 0)?.to_owned());
+                Value::Undefined
+            }
             op::CARET => {
                 self.state.caret = match args.first() {
                     Some(Value::Num(n)) => {
@@ -1021,6 +1027,7 @@ impl Scripting {
             live_sockets: 0,
             wasm: None,
             caret: None,
+            clipboard: None,
         };
         // The runtime's first act is `dom.js`, which already talks to the page.
         let created = js::with_host(&mut PageHost { doc, state: &mut state }, || (engine.create)());
@@ -1378,6 +1385,11 @@ impl Scripting {
             }
         }
         self.advance(doc);
+    }
+
+    /// Text the page copied (taken, not kept).
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.state.clipboard.take()
     }
 
     /// Where the caret is in an element the page edits: a text node (or element) and an offset.

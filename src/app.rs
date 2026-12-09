@@ -83,6 +83,8 @@ pub struct App {
     /// Link under the mouse pointer or focused, shown at the bottom like Firefox does.
     pub hover: Option<Url>,
     pub quit: bool,
+    /// Text to put on the system clipboard (the terminal does it; see `lib.rs`).
+    pub clipboard: Option<String>,
     /// Content area on screen: x, y, columns, rows.
     pub viewport: (u16, u16, usize, usize),
     pub toolbar: Toolbar,
@@ -114,6 +116,7 @@ impl App {
             message: None,
             hover: None,
             quit: false,
+            clipboard: None,
             viewport: (0, 0, 80, 24),
             toolbar: Toolbar::default(),
             grid: None,
@@ -385,6 +388,10 @@ impl App {
         {
             self.url = url.clone();
             readdressed = true;
+        }
+        if let Some(text) = self.page.as_mut().and_then(|p| p.take_clipboard()) {
+            self.message(format!("Copied {} characters", text.chars().count()));
+            self.clipboard = Some(text);
         }
         if let Some(notice) = self.page.as_mut().and_then(|p| p.take_script_notices().into_iter().next()) {
             self.message(notice);

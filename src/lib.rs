@@ -331,6 +331,18 @@ async fn run(
                 pending = true;
             }
         }
+        // A page copied something: the terminal puts it on the clipboard (OSC 52, which most
+        // terminals understand; at most 100 kB of text).
+        if let Some(text) = app.clipboard.take() {
+            let mut cut = text.as_str();
+            while cut.len() > 100_000 {
+                cut = &cut[..cut.floor_char_boundary(100_000)];
+            }
+            let _ = crossterm::execute!(
+                io::stdout(),
+                crossterm::style::Print(format!("\x1b]52;c;{}\x07", base64(cut.as_bytes())))
+            );
+        }
         if app.quit {
             break Ok(());
         }
@@ -521,6 +533,19 @@ async fn settle(engine: &engine::Engine, page: &mut engine::Page, rx: &mut mpsc:
     }
 }
 
+/// Standard base64 (for OSC 52).
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { TABLE[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
 /// The rendered cells as HTML, colors included (handy for sharing or checking a rendering).
 fn grid_html(grid: &paint::Grid) -> String {
     let mut out = String::from(
@@ -553,4 +578,15 @@ fn grid_html(grid: &paint::Grid) -> String {
         out.push('\n');
     }
     out + "</pre></body></html>\n"
+}
+
+#[cfg(test)]
+mod base64_tests {
+    #[test]
+    fn as_rfc_4648_has_it() {
+        let cases = [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy"), ("é", "w6k=")];
+        for (plain, encoded) in cases {
+            assert_eq!(super::base64(plain.as_bytes()), encoded);
+        }
+    }
 }
