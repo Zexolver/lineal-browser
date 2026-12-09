@@ -408,8 +408,11 @@ impl js::Host for PageHost<'_> {
                 let id = id_arg(args, 0)?;
                 self.node(id)?;
                 self.fresh_layout();
+                // Blitz moves an element's own box by the element's own scroll offset (its
+                // contents are where they should be): put it back.
+                let own = self.node(id)?.scroll_offset();
                 match self.doc.get_client_bounding_rect(id) {
-                    Some(r) => Value::Str(format!("{},{},{},{}", r.x, r.y, r.width, r.height)),
+                    Some(r) => Value::Str(format!("{},{},{},{}", r.x + own.x, r.y + own.y, r.width, r.height)),
                     None => Value::Str("0,0,0,0".into()),
                 }
             }
