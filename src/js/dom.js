@@ -933,7 +933,7 @@
     HTMLPreElement: "pre", HTMLBRElement: "br", HTMLHRElement: "hr", HTMLTableElement: "table", HTMLTableRowElement: "tr",
     HTMLTableCellElement: "td th", HTMLTableSectionElement: "thead tbody tfoot", HTMLTableCaptionElement: "caption", HTMLTitleElement: "title",
     HTMLQuoteElement: "blockquote q", HTMLPictureElement: "picture", HTMLDetailsElement: "details", HTMLDialogElement: "dialog",
-    HTMLCanvasElement: "canvas", HTMLSourceElement: "source", HTMLMenuElement: "menu",
+    HTMLSourceElement: "source", HTMLMenuElement: "menu",
     HTMLFieldSetElement: "fieldset", HTMLLegendElement: "legend", HTMLDataListElement: "datalist", HTMLOptGroupElement: "optgroup",
     HTMLProgressElement: "progress", HTMLMeterElement: "meter", HTMLTimeElement: "time", HTMLSlotElement: "slot", HTMLBaseElement: "base",
     HTMLObjectElement: "object", HTMLEmbedElement: "embed", HTMLMapElement: "map", HTMLAreaElement: "area", HTMLOutputElement: "output",
@@ -981,6 +981,70 @@
     get selectionStart() { return this.value.length; }
     get selectionEnd() { return this.value.length; }
   }));
+  // A canvas draws nothing here, but its 2D context takes every call, measures text as a
+  // monospace font would, and reads back as transparent. There is no WebGL (getContext says null).
+  class ImageData {
+    constructor(a, b, c) {
+      if (a instanceof Uint8ClampedArray) { this.data = a; this.width = b; this.height = c === undefined ? a.length / 4 / b : c; }
+      else { this.width = a; this.height = b; this.data = new Uint8ClampedArray(Math.max(0, a * b * 4)); }
+      this.colorSpace = "srgb";
+    }
+  }
+  const fontSize = (font) => { const m = /(\d+(?:\.\d+)?)px/.exec(font || ""); return m ? Number(m[1]) : 10; };
+  class CanvasRenderingContext2D {
+    constructor(canvas) {
+      this.canvas = canvas; this._stack = [];
+      Object.assign(this, { fillStyle: "#000000", strokeStyle: "#000000", font: "10px sans-serif", textAlign: "start", textBaseline: "alphabetic", direction: "inherit",
+        lineWidth: 1, lineCap: "butt", lineJoin: "miter", miterLimit: 10, lineDashOffset: 0, globalAlpha: 1, globalCompositeOperation: "source-over",
+        shadowBlur: 0, shadowColor: "rgba(0, 0, 0, 0)", shadowOffsetX: 0, shadowOffsetY: 0, filter: "none", imageSmoothingEnabled: true, imageSmoothingQuality: "low",
+        letterSpacing: "0px", wordSpacing: "0px", fontKerning: "auto", textRendering: "auto" });
+    }
+    save() { this._stack.push({ fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, font: this.font, globalAlpha: this.globalAlpha, lineWidth: this.lineWidth }); }
+    restore() { const s = this._stack.pop(); if (s) Object.assign(this, s); }
+    measureText(text) {
+      const size = fontSize(this.font), width = String(text).length * size * 0.6;
+      return { width, actualBoundingBoxLeft: 0, actualBoundingBoxRight: width, actualBoundingBoxAscent: size * 0.8, actualBoundingBoxDescent: size * 0.2,
+        fontBoundingBoxAscent: size * 0.8, fontBoundingBoxDescent: size * 0.2, emHeightAscent: size * 0.8, emHeightDescent: size * 0.2, alphabeticBaseline: 0, hangingBaseline: size * 0.8, ideographicBaseline: -size * 0.2 };
+    }
+    getImageData(x, y, w, h) { return new ImageData(Math.abs(w), Math.abs(h)); }
+    createImageData(w, h) { return w instanceof ImageData ? new ImageData(w.width, w.height) : new ImageData(Math.abs(w), Math.abs(h)); }
+    putImageData() {}
+    createLinearGradient() { return { addColorStop() {} }; }
+    createRadialGradient() { return { addColorStop() {} }; }
+    createConicGradient() { return { addColorStop() {} }; }
+    createPattern() { return { setTransform() {} }; }
+    getTransform() { return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0, isIdentity: true, inverse() { return this; } }; }
+    getLineDash() { return []; }
+    isPointInPath() { return false; }
+    isPointInStroke() { return false; }
+    getContextAttributes() { return { alpha: true, colorSpace: "srgb", desynchronized: false, willReadFrequently: false }; }
+    isContextLost() { return false; }
+  }
+  for (const name of ["fillRect", "clearRect", "strokeRect", "fillText", "strokeText", "drawImage", "beginPath", "closePath", "moveTo", "lineTo", "bezierCurveTo",
+    "quadraticCurveTo", "arc", "arcTo", "ellipse", "rect", "roundRect", "fill", "stroke", "clip", "translate", "scale", "rotate", "transform", "setTransform",
+    "resetTransform", "setLineDash", "reset", "drawFocusIfNeeded"]) CanvasRenderingContext2D.prototype[name] = function () {};
+  // The smallest transparent PNG, for toDataURL().
+  const EMPTY_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  exported.HTMLCanvasElement = tag("canvas", () => {
+    class HTMLCanvasElement extends HTMLElement {
+      get width() { const v = parseInt(this.getAttribute("width"), 10); return v >= 0 ? v : 300; }
+      set width(v) { this.setAttribute("width", String(v >>> 0)); }
+      get height() { const v = parseInt(this.getAttribute("height"), 10); return v >= 0 ? v : 150; }
+      set height(v) { this.setAttribute("height", String(v >>> 0)); }
+      getContext(kind) { if (kind !== "2d") return null; return this._context || (this._context = new CanvasRenderingContext2D(this)); }
+      toDataURL() { return EMPTY_PNG; }
+      toBlob(callback, type) { setTimeout(() => callback(new Blob([binaryToBytes(atob(EMPTY_PNG.split(",")[1]))], { type: type || "image/png" })), 0); }
+      captureStream() { throw new DOMException("Canvas capture is not available", "NotSupportedError"); }
+      transferControlToOffscreen() { return new OffscreenCanvas(this.width, this.height); }
+    }
+    return HTMLCanvasElement;
+  });
+  class OffscreenCanvas extends EventTarget {
+    constructor(width, height) { super(); this.width = width; this.height = height; }
+    getContext(kind) { if (kind !== "2d") return null; return this._context || (this._context = new CanvasRenderingContext2D(this)); }
+    convertToBlob(options) { return Promise.resolve(new Blob([binaryToBytes(atob(EMPTY_PNG.split(",")[1]))], { type: (options && options.type) || "image/png" })); }
+    transferToImageBitmap() { return { width: this.width, height: this.height, close() {} }; }
+  }
   // Audio and video: nothing is heard or seen in a terminal, but the elements behave as players
   // that can play nothing (`canPlayType` says so): play() resolves and the media ends at once.
   class HTMLMediaElement extends HTMLElement {
@@ -3690,6 +3754,7 @@
       open() { return null; }, postMessage(data) { setTimeout(() => global.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: global.origin, source: global })), 0); },
       UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, WebSocket, CloseEvent, Selection, StaticRange,
       AudioContext, OfflineAudioContext, BaseAudioContext, AudioNode, AudioParam, AudioBuffer, webkitAudioContext: AudioContext,
+      CanvasRenderingContext2D, ImageData, OffscreenCanvas,
       PopStateEvent, HashChangeEvent, TransitionEvent, AnimationEvent, Animation, KeyframeEffect, AnimationPlaybackEvent, MutationObserver, Worker,
       IntersectionObserver, ResizeObserver,
       PerformanceObserver: Object.assign(class PerformanceObserver extends Observer {}, { supportedEntryTypes: [] }),
