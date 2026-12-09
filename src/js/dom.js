@@ -2706,6 +2706,8 @@
   const algorithmName = (a) => String(typeof a === "string" ? a : a && a.name).toUpperCase();
   const hashName = (h) => { const n = algorithmName(h); if (!/^SHA-(1|256|384|512)$/.test(n)) throw new DOMException("Unrecognized hash " + n, "NotSupportedError"); return n; };
   const promised = (fn) => { try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e instanceof DOMException || e instanceof TypeError ? e : new DOMException(e.message, "OperationError")); } };
+  // What Rust refuses (bad data, a wrong key) is an OperationError, whatever the engine made of it.
+  const cryptoHost = (op, a, b, c, d, e) => { try { return host(op, a, b, c, d, e); } catch (err) { throw new DOMException(err && err.message, "OperationError"); } };
   const keyFor = (key, name, usage) => {
     if (!(key instanceof CryptoKey) || key.algorithm.name !== name) throw new DOMException("The key is not a " + name + " key", "InvalidAccessError");
     if (usage && !key.usages.includes(usage)) throw new DOMException("The key may not be used to " + usage, "InvalidAccessError");
@@ -2733,10 +2735,10 @@
   const aesGcm = (encrypt, algorithm, key, data) => {
     keyFor(key, "AES-GCM", encrypt ? "encrypt" : "decrypt");
     if (algorithm.tagLength !== undefined && algorithm.tagLength !== 128) throw new DOMException("AES-GCM here uses a 128-bit tag", "NotSupportedError");
-    return binaryToBytes(host(OP.AES_GCM, encrypt, bytesToBinary(key._raw), bytesToBinary(toBytes(algorithm.iv)),
+    return binaryToBytes(cryptoHost(OP.AES_GCM, encrypt, bytesToBinary(key._raw), bytesToBinary(toBytes(algorithm.iv)),
       bytesToBinary(algorithm.additionalData === undefined ? new Uint8Array(0) : toBytes(algorithm.additionalData)), bytesToBinary(toBytes(data)))).buffer;
   };
-  const hmac = (key, data) => binaryToBytes(host(OP.HMAC, key.algorithm.hash.name, bytesToBinary(key._raw), bytesToBinary(toBytes(data))));
+  const hmac = (key, data) => binaryToBytes(cryptoHost(OP.HMAC, key.algorithm.hash.name, bytesToBinary(key._raw), bytesToBinary(toBytes(data))));
   const crypto = {
     getRandomValues(array) {
       if (!ArrayBuffer.isView(array) || array instanceof Float32Array || array instanceof Float64Array) throw new TypeError("getRandomValues needs an integer typed array");
