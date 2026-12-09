@@ -191,7 +191,7 @@ fn run_fetch_page(engine: &Engine, runtime: &tokio::runtime::Runtime) -> Vec<Str
     std::thread::spawn(move || test_server::sockets(sockets));
     let url = url::Url::parse(&format!("http://127.0.0.1:{main_port}/?other={other_port}&ws={socket_port}"))
         .expect("local URL");
-    runtime.block_on(run_page(engine, include_str!("tests/fetch.html"), &url, 44))
+    runtime.block_on(run_page(engine, include_str!("tests/fetch.html"), &url, 46))
 }
 
 /// A tiny HTTP server with the routes `tests/fetch.html` uses.
@@ -288,6 +288,21 @@ mod test_server {
             let mut body = vec![0; length.unwrap_or(0)];
             reader.read_exact(&mut body)?;
             let path = target.split('?').next().unwrap_or("/").to_owned();
+            // A stream of server-sent events, written a part at a time (the connection's end is
+            // the body's end).
+            if path == "/events" && main {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+                for part in [
+                    "data: one\n\n",
+                    ": a comment\ndata: two\ndata: lines\n\n",
+                    "event: tick\nid: 7\ndata: 3\n\nretry: 60000\n\n",
+                ] {
+                    stream.write_all(part.as_bytes())?;
+                    stream.flush()?;
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                return Ok(());
+            }
             let request = Request { method, path, headers, body };
             let (status, kind, extra, body) = if main { main_origin(&request) } else { other_origin(&request) };
             let mut head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n", body.len());

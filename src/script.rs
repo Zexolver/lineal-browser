@@ -49,6 +49,8 @@ struct State {
     next_socket: u64,
     /// WebSockets opened and not yet closed.
     live_sockets: usize,
+    /// Streaming answers (fetch ids) whose body is still coming.
+    streams: std::collections::HashSet<u64>,
     /// The page's WebAssembly, once it uses any.
     wasm: Option<Box<crate::wasm::Wasm>>,
     /// Where the caret is in an element the page edits (see `CARET`).
@@ -604,8 +606,14 @@ impl js::Host for PageHost<'_> {
                 let id = args.first().and_then(Value::num).unwrap_or(0.0) as u64;
                 Value::Str(match self.state.fetches.get(&id) {
                     Some(Ok(r)) => {
-                        let mut head =
-                            format!("ok\n{}\n{}\n{}\n{}", r.status, r.status_text, r.url, if r.opaque { 1 } else { 0 });
+                        let kind = if r.opaque {
+                            "1"
+                        } else if r.streaming {
+                            "s"
+                        } else {
+                            "0"
+                        };
+                        let mut head = format!("ok\n{}\n{}\n{}\n{kind}", r.status, r.status_text, r.url);
                         for (name, value) in &r.headers {
                             head += &format!("\n{name}: {value}");
                         }
@@ -625,6 +633,7 @@ impl js::Host for PageHost<'_> {
             }
             op::FETCH_ABORT => {
                 let id = args.first().and_then(Value::num).unwrap_or(0.0) as u64;
+                self.state.streams.remove(&id);
                 self.state.fetcher.abort(id);
                 self.state.fetches.remove(&id);
                 Value::Undefined
@@ -898,6 +907,10 @@ pub enum ScriptEvent {
     Fetched { id: u64, result: Result<FetchResponse, String> },
     /// One of the page's workers has something to say.
     Worker { id: u64, event: WorkerEvent },
+    /// More of a streaming answer's body.
+    FetchChunk { id: u64, bytes: Vec<u8> },
+    /// A streaming answer's body is over (or broke off, with why).
+    FetchEnd { id: u64, error: Option<String> },
     /// Something happened to one of the page's WebSockets.
     Socket { id: u64, event: SocketEvent },
 }
@@ -930,6 +943,8 @@ pub struct FetchResponse {
     pub body: Vec<u8>,
     /// The script may know nothing about it (a `no-cors` answer from another origin).
     pub opaque: bool,
+    /// The body follows in `FetchChunk` events, and a `FetchEnd`.
+    pub streaming: bool,
 }
 
 /// How scripts get at the network. Answers come back as [`ScriptEvent`]s, through the app.
@@ -1025,6 +1040,7 @@ impl Scripting {
             history: Vec::new(),
             next_socket: 1,
             live_sockets: 0,
+            streams: std::collections::HashSet::new(),
             wasm: None,
             caret: None,
             clipboard: None,
@@ -1378,7 +1394,19 @@ impl Scripting {
                     self.arrived.insert(url, result);
                 }
             }
+            ScriptEvent::FetchChunk { id, bytes } => {
+                let binary: String = bytes.iter().map(|b| *b as char).collect();
+                self.glue(doc, &format!("__lineal.fetchChunk({id}, {})", json_string(&binary)));
+            }
+            ScriptEvent::FetchEnd { id, error } => {
+                self.state.streams.remove(&id);
+                let error = error.map_or("null".into(), |e| json_string(&e));
+                self.glue(doc, &format!("__lineal.fetchEnd({id}, {error})"));
+            }
             ScriptEvent::Fetched { id, result } => {
+                if result.as_ref().is_ok_and(|r| r.streaming) {
+                    self.state.streams.insert(id);
+                }
                 self.state.fetches.insert(id, result);
                 // The body stays here until the script reads it, or lets go of the response.
                 self.glue(doc, &format!("__lineal.fetched({id})"));
@@ -1399,7 +1427,7 @@ impl Scripting {
 
     /// How many WebSockets the page has open (they can bring news at any time).
     pub fn live_sockets(&self) -> usize {
-        self.state.live_sockets
+        self.state.live_sockets + self.state.streams.len()
     }
 
     /// Nothing is left to load or run (timers aside).

@@ -181,7 +181,7 @@
     constructor(type, init) { super(type, init); init = init || {}; this.code = init.code || 0; this.reason = init.reason || ""; this.wasClean = !!init.wasClean; }
   }
   class MessageEvent extends Event {
-    constructor(type, init) { super(type, init); init = init || {}; this.data = init.data; this.origin = init.origin || ""; this.ports = init.ports || []; this.source = init.source || null; }
+    constructor(type, init) { super(type, init); init = init || {}; this.data = init.data; this.origin = init.origin || ""; this.lastEventId = init.lastEventId || ""; this.ports = init.ports || []; this.source = init.source || null; }
   }
 
   // Called without a receiver (a bare `addEventListener(...)` in strict code), these act on the
@@ -3089,6 +3089,64 @@
     async instantiateStreaming(response, imports) { return WebAssembly.instantiate(await (await response).arrayBuffer(), imports); },
   };
   Object.defineProperty(WebAssembly, Symbol.toStringTag, { value: "WebAssembly" });
+  // Server-sent events, read from a streaming fetch; the connection is made again (after
+  // `retry`, with the last event's id) when it ends.
+  class EventSource extends EventTarget {
+    constructor(url, init) {
+      super();
+      try { this.url = new URL(String(url), host(OP.LOCATION)).href; } catch (e) { throw new DOMException("'" + url + "' is not a valid address", "SyntaxError"); }
+      this.withCredentials = !!(init && init.withCredentials); this.readyState = 0;
+      this._retry = 3000; this._lastId = ""; this._timer = 0;
+      this._connect();
+    }
+    _connect() {
+      const control = (this._control = new AbortController());
+      const headers = { Accept: "text/event-stream", "Cache-Control": "no-cache" };
+      if (this._lastId) headers["Last-Event-ID"] = this._lastId;
+      fetch(this.url, { headers, credentials: this.withCredentials ? "include" : "same-origin", signal: control.signal, cache: "no-store" }).then(async (response) => {
+        if (this.readyState === 2) return;
+        if (!response.ok || !/^text\/event-stream/i.test(response.headers.get("content-type") || "")) { this._lost(true); return; }
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+        const reader = response.body.getReader(), decoder = new TextDecoder();
+        let buffer = "", data = [], type = "", id = null;
+        const origin = new URL(this.url).origin;
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done || this.readyState === 2) break;
+          buffer += decoder.decode(value, { stream: true });
+          for (let at = buffer.search(/\r\n|\r|\n/); at >= 0; at = buffer.search(/\r\n|\r|\n/)) {
+            const line = buffer.slice(0, at);
+            buffer = buffer.slice(at + (buffer.startsWith("\r\n", at) ? 2 : 1));
+            if (line === "") {
+              if (id !== null) this._lastId = id;
+              if (data.length) this.dispatchEvent(new MessageEvent(type || "message", { data: data.join("\n"), origin, lastEventId: this._lastId }));
+              data = []; type = ""; id = null;
+            } else if (!line.startsWith(":")) {
+              const colon = line.indexOf(":"), field = colon < 0 ? line : line.slice(0, colon);
+              let text = colon < 0 ? "" : line.slice(colon + 1);
+              if (text.startsWith(" ")) text = text.slice(1);
+              if (field === "data") data.push(text);
+              else if (field === "event") type = text;
+              else if (field === "id" && !text.includes("\0")) id = text;
+              else if (field === "retry" && /^\d+$/.test(text)) this._retry = Number(text);
+            }
+          }
+        }
+        this._lost(false);
+      }, () => this._lost(false));
+    }
+    // The connection ended: try again later, unless it can't be had at all or was closed.
+    _lost(forGood) {
+      if (this.readyState === 2) return;
+      this.readyState = forGood ? 2 : 0;
+      this.dispatchEvent(new Event("error"));
+      if (this.readyState === 0) this._timer = setTimeout(() => { if (this.readyState === 0) this._connect(); }, this._retry);
+    }
+    close() { this.readyState = 2; clearTimeout(this._timer); if (this._control) this._control.abort(); }
+  }
+  for (const [i, name] of ["CONNECTING", "OPEN", "CLOSED"].entries()) { EventSource[name] = i; EventSource.prototype[name] = i; }
+  handlerProps(EventSource.prototype, null, ["open", "message", "error"]);
   // A worker, as its page sees it: a script running on a thread of its own, reached by messages.
   const workers = new Map();
   class Worker extends EventTarget {
@@ -3563,7 +3621,9 @@
     clone() {
       if (this.bodyUsed) throw new TypeError("The body has already been read");
       if (this._bytes === undefined && this._id !== undefined) { this._bytes = binaryToBytes(host(OP.FETCH_BYTES, this._id)); this._id = undefined; }
-      const copy = new Response(this._bytes === undefined ? null : this._bytes.slice(), { status: this.status, statusText: this.statusText, headers: this.headers });
+      let body = this._bytes === undefined ? null : this._bytes.slice();
+      if (this._source) { const [mine, theirs] = this._source.tee(); this._source = mine; body = theirs; }
+      const copy = new Response(body, { status: this.status, statusText: this.statusText, headers: this.headers });
       copy.type = this.type; copy.url = this.url; copy.redirected = this.redirected;
       return copy;
     }
@@ -3611,6 +3671,14 @@
     signal.addEventListener("abort", stop, { once: true });
     fetching.set(id, { resolve, reject, request, stop });
   });
+  const streaming = new Map(); // fetch id -> the controller of its body's stream
+  const fetchChunk = (id, data) => { const c = streaming.get(id); if (c) c.enqueue(binaryToBytes(data)); };
+  const fetchEnd = (id, error) => {
+    const c = streaming.get(id);
+    if (!c) return;
+    streaming.delete(id);
+    if (error === null) c.close(); else c.error(new TypeError("The connection broke off: " + error));
+  };
   const fetched = (id) => {
     const waiting = fetching.get(id);
     if (!waiting) { host(OP.FETCH_ABORT, id); return; }
@@ -3624,7 +3692,15 @@
     response.redirected = head[3] !== waiting.request.url;
     response.type = head[4] === "1" ? "opaque" : parseURL(head[3])[8] === global.origin ? "basic" : "cors";
     for (const line of head.slice(5)) { const i = line.indexOf(": "); if (i > 0) response.headers.append(line.slice(0, i), line.slice(i + 2)); }
-    if (head[4] !== "1" && waiting.request.method !== "HEAD") { response._id = id; if (unread) unread.register(response, id); } else host(OP.FETCH_ABORT, id);
+    if (head[4] === "s") {
+      // A stream (server-sent events, lines of JSON): its body comes as it arrives.
+      host(OP.FETCH_TEXT, id); // (lets go of the head)
+      response._source = new ReadableStream({ start(c) { streaming.set(id, c); }, cancel() { streaming.delete(id); host(OP.FETCH_ABORT, id); } });
+      waiting.request.signal.addEventListener("abort", () => {
+        const c = streaming.get(id);
+        if (c) { streaming.delete(id); c.error(new DOMException("The operation was aborted", "AbortError")); host(OP.FETCH_ABORT, id); }
+      }, { once: true });
+    } else if (head[4] !== "1" && waiting.request.method !== "HEAD") { response._id = id; if (unread) unread.register(response, id); } else host(OP.FETCH_ABORT, id);
     waiting.resolve(response);
   };
 
@@ -3924,7 +4000,7 @@
       focus() {}, blur() {}, close() {}, stop() {}, print() {},
       alert(m) { host(OP.CONSOLE, "info", "alert: " + m); }, confirm() { return false; }, prompt() { return null; },
       open() { return null; }, postMessage(data) { setTimeout(() => global.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: global.origin, source: global })), 0); },
-      UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, WebSocket, CloseEvent, Selection, StaticRange, ClipboardItem,
+      UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, WebSocket, CloseEvent, EventSource, Selection, StaticRange, ClipboardItem,
       AudioContext, OfflineAudioContext, BaseAudioContext, AudioNode, AudioParam, AudioBuffer, webkitAudioContext: AudioContext,
       CanvasRenderingContext2D, ImageData, OffscreenCanvas,
       PopStateEvent, HashChangeEvent, TransitionEvent, AnimationEvent, Animation, KeyframeEffect, AnimationPlaybackEvent, MutationObserver, Worker,
@@ -3961,6 +4037,9 @@
       script(id) { internal.currentScript = id === null ? null : wrap(id); },
       // A fetch() got its answer.
       fetched(id) { fetched(id); wake(); },
+      // More of a streaming answer, or its end.
+      fetchChunk(id, data) { fetchChunk(id, data); wake(); },
+      fetchEnd(id, error) { fetchEnd(id, error); wake(); },
       // Back or forward through history, if that stays within this page.
       traverse(delta) { host(OP.EVENT_RESULT, traverse(delta)); wake(); },
       // Something happened to a WebSocket.

@@ -90,6 +90,22 @@ const fails = async (name, promise, kind) => { try { await promise; eq(name, "re
     eq("compression streams", [squeezed[0], squeezed[1], squeezed.length < original.length, unsqueezed.length, new TextDecoder().decode(unsqueezed) === new TextDecoder().decode(original), raw.length, shouted, broken],
       [31, 139, true, original.length, true, original.length, "AB!", "TypeError"]);
 
+    // A streaming answer arrives a part at a time; EventSource reads server-sent events from one.
+    const live = await fetch("/events");
+    const liveReader = live.body.getReader(), liveFirst = await liveReader.read();
+    const firstText = new TextDecoder().decode(liveFirst.value);
+    let restText = "";
+    for (;;) { const { value, done } = await liveReader.read(); if (done) break; restText += new TextDecoder().decode(value); }
+    eq("a streaming answer comes in parts", [live.headers.get("content-type"), firstText, restText.includes("event: tick")], ["text/event-stream", "data: one\n\n", true]);
+    const events = await new Promise((resolve) => {
+      const got = [], source = new EventSource("/events");
+      source.onopen = () => got.push("open " + source.readyState);
+      source.onmessage = (e) => got.push(e.data);
+      source.addEventListener("tick", (e) => got.push("tick " + e.data + " id " + e.lastEventId));
+      source.onerror = () => { got.push("ended " + source.readyState); source.close(); resolve(got); };
+    });
+    eq("EventSource", events, ["open 1", "one", "two\nlines", "tick 3 id 7", "ended 0"]);
+
     // WebSockets: open, text and bytes both ways, closed by the server and by the page, failing.
     const talk = await new Promise((resolve) => {
       const log = [], s = new WebSocket(SOCKETS + "/talk", ["other", "chat"]);

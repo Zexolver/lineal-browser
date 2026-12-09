@@ -1056,8 +1056,27 @@ impl crate::script::Fetcher for ScriptNet {
             }
             let _done = Done(net.pending.clone());
             net.client.blocker.wait_ready().await;
-            let result = crate::fetch::perform(&net.client, &page, request).await;
-            let _ = tx.send(Msg::Script { page: number, event: crate::script::ScriptEvent::Fetched { id, result } });
+            use crate::script::ScriptEvent;
+            let send = |event| {
+                let _ = tx.send(Msg::Script { page: number, event });
+            };
+            match crate::fetch::start(&net.client, &page, request).await {
+                Ok(crate::fetch::Answer::Streaming(head, mut body)) => {
+                    send(ScriptEvent::Fetched { id, result: Ok(head) });
+                    // A stream may go on for as long as the page is open: it is a connection
+                    // now, not something being loaded.
+                    drop(_done);
+                    loop {
+                        match body.chunk().await {
+                            Ok(Some(chunk)) => send(ScriptEvent::FetchChunk { id, bytes: chunk.to_vec() }),
+                            Ok(None) => break send(ScriptEvent::FetchEnd { id, error: None }),
+                            Err(e) => break send(ScriptEvent::FetchEnd { id, error: Some(crate::fetch::describe(e)) }),
+                        }
+                    }
+                }
+                Ok(crate::fetch::Answer::Whole(response)) => send(ScriptEvent::Fetched { id, result: Ok(response) }),
+                Err(why) => send(ScriptEvent::Fetched { id, result: Err(why) }),
+            }
         });
         let mut requests = self.requests.lock().unwrap();
         requests.retain(|_, task| !task.is_finished());

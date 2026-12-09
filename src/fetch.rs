@@ -115,20 +115,43 @@ fn list(headers: &HeaderMap, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Performs one script request for the page at `page`.
-pub async fn perform(http: &Http, page: &Url, request: FetchRequest) -> Result<FetchResponse, String> {
+/// How an answer arrives: whole, or (for streams of events, whose end may be a long way off) its
+/// head now and its body as it comes.
+pub enum Answer {
+    Whole(FetchResponse),
+    Streaming(FetchResponse, reqwest::Response),
+}
+
+/// Whether an answer of this type is a stream that scripts read as it comes (server-sent
+/// events, lines of JSON).
+fn streams(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name == "content-type" && {
+            let kind = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            matches!(
+                kind.as_str(),
+                "text/event-stream" | "application/x-ndjson" | "application/jsonl" | "application/json-seq"
+            )
+        }
+    })
+}
+
+/// Performs one script request for the page at `page`: the whole answer, or for a stream its
+/// head and the response to read the rest from.
+pub async fn start(http: &Http, page: &Url, request: FetchRequest) -> Result<Answer, String> {
     let url = request.url.clone();
     if url.scheme() == "data" {
         let body = crate::engine::data_url(url.as_str()).ok_or("bad data: URL")?.to_vec();
         let kind = url.path().split([',', ';']).next().filter(|k| !k.is_empty()).unwrap_or("text/plain").to_owned();
-        return Ok(FetchResponse {
+        return Ok(Answer::Whole(FetchResponse {
             status: 200,
             status_text: "OK".into(),
             url,
             headers: vec![("content-type".into(), kind)],
             body,
             opaque: false,
-        });
+            streaming: false,
+        }));
     }
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("{}: URLs cannot be fetched", url.scheme()));
@@ -202,14 +225,15 @@ pub async fn perform(http: &Http, page: &Url, request: FetchRequest) -> Result<F
     // A redirect may have led somewhere else: judge by where the answer really came from.
     let cross = final_url.origin() != page.origin();
     if cross && request.no_cors {
-        return Ok(FetchResponse {
+        return Ok(Answer::Whole(FetchResponse {
             status: 0,
             status_text: String::new(),
             url: final_url,
             headers: Vec::new(),
             body: Vec::new(),
             opaque: true,
-        });
+            streaming: false,
+        }));
     }
     if cross {
         allowed(response.headers(), &origin, with_credentials)?;
@@ -224,8 +248,20 @@ pub async fn perform(http: &Http, page: &Url, request: FetchRequest) -> Result<F
         .filter(|(name, _)| {
             !cross || SAFELISTED_RESPONSE.contains(&name.as_str()) || exposed.iter().any(|e| e == "*" || e == name)
         })
-        .collect();
+        .collect::<Vec<_>>();
     let status = response.status();
+    if streams(&headers) {
+        let head = FetchResponse {
+            status: status.as_u16(),
+            status_text: status.canonical_reason().unwrap_or("").to_owned(),
+            url: final_url,
+            headers,
+            body: Vec::new(),
+            opaque: false,
+            streaming: true,
+        };
+        return Ok(Answer::Streaming(head, response));
+    }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(describe)? {
         if body.len() + chunk.len() > MAX_BODY {
@@ -233,17 +269,18 @@ pub async fn perform(http: &Http, page: &Url, request: FetchRequest) -> Result<F
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(FetchResponse {
+    Ok(Answer::Whole(FetchResponse {
         status: status.as_u16(),
         status_text: status.canonical_reason().unwrap_or("").to_owned(),
         url: final_url,
         headers,
         body,
         opaque: false,
-    })
+        streaming: false,
+    }))
 }
 
-fn describe(e: reqwest::Error) -> String {
+pub fn describe(e: reqwest::Error) -> String {
     use std::error::Error;
     let mut message = e.to_string();
     let mut source = e.source();
