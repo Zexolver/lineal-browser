@@ -552,6 +552,13 @@ impl js::Host for PageHost<'_> {
                 self.doc.clear_focus();
                 Value::Undefined
             }
+            op::FORM_SUBMIT => {
+                let form = id_arg(args, 0)?;
+                self.node(form)?;
+                let submitter = args.get(1).and_then(Value::num).and_then(node_id).unwrap_or(form);
+                self.doc.submit_form(form, submitter);
+                Value::Undefined
+            }
             op::CLIPBOARD => {
                 self.state.clipboard = Some(str_arg(args, 0)?.to_owned());
                 Value::Undefined

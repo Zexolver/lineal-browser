@@ -188,6 +188,8 @@ host_ops! {
     /// `(id) -> body`, one character per byte. Takes the body.
     FETCH_BYTES = 74,
     FETCH_ABORT = 75,
+    /// `(form, submitter | null)`: submits the form (the browser navigates to its answer).
+    FORM_SUBMIT = 78,
     /// `document.cookie`, read and written.
     COOKIE_GET = 76,
     COOKIE_SET = 77,

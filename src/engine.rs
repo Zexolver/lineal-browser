@@ -1634,6 +1634,29 @@ mod script_input_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_script_can_send_a_form() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let html = r#"<!doctype html><body>
+            <form id="f" action="/sent" method="get"><input name="q" value="hello"><button id="b" name="via" value="button">go</button></form>
+            <script>window.send = (how) => how === "submit" ? document.getElementById("f").submit() : document.getElementById("f").requestSubmit(document.getElementById("b"));</script>"#;
+        let mut page = page_of(tx, html);
+        page.run_script("send('submit')");
+        let mut sent = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Navigate(options) = msg {
+                sent.push(options.url.to_string());
+            }
+        }
+        page.run_script("send('request')");
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Navigate(options) = msg {
+                sent.push(options.url.to_string());
+            }
+        }
+        assert_eq!(sent, ["https://lineal.test/sent?q=hello", "https://lineal.test/sent?q=hello&via=button"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn ticking_a_box_and_pressing_the_button() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut page = page(tx);

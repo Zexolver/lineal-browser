@@ -1726,7 +1726,8 @@
   for (const [part, i] of [["username", 9], ["password", 10]]) Object.defineProperty(URL.prototype, part, { configurable: true, get() { return this._p[i]; }, set(v) { this._set(part, v); } });
 
   // ---- document -----------------------------------------------------------------------------
-  const internal = { active: null, currentScript: null, readyState: "loading", submit() {} };
+  // (`submit`: a form is sent for real; the browser loads what comes back.)
+  const internal = { active: null, currentScript: null, readyState: "loading", submit(form, submitter) { host(OP.FORM_SUBMIT, form[ID], submitter ? submitter[ID] : null); } };
   class Document extends Node {
     get nodeType() { return 9; }
     get nodeName() { return "#document"; }
