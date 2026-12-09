@@ -443,6 +443,8 @@ section("smaller things", () => {
   const bottom = scroller.scrollTop === scroller.scrollHeight - scroller.clientHeight;
   scroller.scrollTop = 0; scroller.querySelector("#deep").scrollIntoView();
   eq("scrolling an element", [sizes0, after, bottom, scroller.scrollTop > 300], [[64, true, 0, 2], 100, true, true]);
+  eq("CSS.supports", [CSS.supports("display", "grid"), CSS.supports("display", "nonsense"), CSS.supports("(display: flex) and (not (color: nope))"), CSS.supports("selector(:is(a, b))"),
+    CSS.supports("no-such-property: 1"), CSS.supports("color: red")], [true, false, true, true, false, true]);
   eq("CSSOM rule classes", ["CSSLayerBlockRule" in window, new CSSStyleSheet().insertRule("a{}") === 0, CSSRule.STYLE_RULE, new CSSMediaRule("@media (x) {}").conditionText], [true, true, 1, "(x)"]);
   // A canvas: nothing is drawn, but nothing breaks.
   const canvas = document.createElement("canvas"), c2d = canvas.getContext("2d");

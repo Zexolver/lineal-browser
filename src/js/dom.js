@@ -2691,7 +2691,8 @@
     takeRecords() { return []; }
   }
   const CSS = {
-    supports() { return false; },
+    // As the style engine itself would decide an @supports rule.
+    supports(a, b) { return host(OP.CSS_SUPPORTS, b === undefined ? String(a) : "(" + a + ": " + b + ")"); },
     escape(s) { return String(s).replace(/[^a-zA-Z0-9_ -￿-]/g, (c) => "\\" + (/[0-9a-zA-Z]/.test(c) ? c.charCodeAt(0).toString(16) + " " : c)).replace(/^-?\d/, (c) => "\\3" + c.slice(-1) + " "); },
   };
   // `performance`: the clock, and the marks and measures scripts set against it (User Timing).

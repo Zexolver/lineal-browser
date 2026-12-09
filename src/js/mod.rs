@@ -169,6 +169,8 @@ host_ops! {
     BLUR = 65,
     /// `(bool)`: whether the event Rust just had dispatched may still do its usual thing.
     EVENT_RESULT = 66,
+    /// `(condition) -> bool`: whether the style engine supports it, as `@supports (...)` would say.
+    CSS_SUPPORTS = 133,
     /// `(text)`: put on the system clipboard (the terminal's, through OSC 52).
     CLIPBOARD = 69,
     /// `(text node | element | null, offset)`: where the caret is, in an editable element that
@@ -295,6 +297,31 @@ fn with_current_host<R>(f: impl FnOnce(&mut dyn Host) -> R) -> Option<R> {
     let result = f(unsafe { &mut *ptr });
     HOST.set(Some(ptr));
     Some(result)
+}
+
+/// Whether Stylo supports a `@supports` condition ("(display: grid)", "selector(:has(a))",
+/// "not (x: y) or (a: b)"). Text that isn't a condition is tried as one in parentheses, as
+/// `CSS.supports` does.
+fn css_supports(condition: &str) -> bool {
+    use style::stylesheets::supports_rule::SupportsCondition;
+    let url = style::stylesheets::UrlExtraData::from(url::Url::parse("about:blank").expect("static URL"));
+    let context = style::parser::ParserContext::new(
+        style::stylesheets::Origin::Author,
+        &url,
+        Some(style::stylesheets::CssRuleType::Style),
+        style_traits::ParsingMode::DEFAULT,
+        style::context::QuirksMode::NoQuirks,
+        std::borrow::Cow::Owned(style::stylesheets::Namespaces::default()),
+        None,
+        None,
+        Default::default(),
+    );
+    let eval = |text: &str| {
+        let mut input = cssparser::ParserInput::new(text);
+        let mut parser = cssparser::Parser::new(&mut input);
+        parser.parse_entirely(SupportsCondition::parse).ok().map(|c| c.eval(&context))
+    };
+    eval(condition).or_else(|| eval(&format!("({condition})"))).unwrap_or(false)
 }
 
 /// The script every runtime starts with: `Intl` (engines here come without it), the host-call
@@ -589,6 +616,7 @@ pub fn host_call(op: u32, args: &[Value]) -> Result<Value, String> {
             };
             return Ok(Value::Str(out.iter().map(|b| *b as char).collect()));
         }
+        op::CSS_SUPPORTS => return Ok(Value::Bool(css_supports(args.first().and_then(Value::str).unwrap_or("")))),
         op::COMPRESS => {
             use std::io::{Read, Write};
             let data: Vec<u8> =
