@@ -110,7 +110,21 @@ fn describe(error: CaughtError<'_>) -> String {
         CaughtError::Exception(ex) => {
             let text = ex.message().unwrap_or_default();
             let name = ex.as_object().get::<_, Coerced<String>>("name").map(|n| n.0).unwrap_or_default();
-            if name.is_empty() { text } else { format!("{name}: {text}") }
+            let head = if name.is_empty() { text } else { format!("{name}: {text}") };
+            // With where it was thrown, which is what makes a page's error something to go on.
+            let frames: String = ex
+                .stack()
+                .map(|stack| {
+                    stack
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| l.starts_with("at "))
+                        .take(4)
+                        .map(|f| format!("\n    {f}"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            head + &frames
         }
         CaughtError::Value(v) => v.get::<Coerced<String>>().map(|s| s.0).unwrap_or_else(|_| "uncaught".into()),
         CaughtError::Error(e) => e.to_string(),
@@ -161,17 +175,7 @@ impl Runtime {
             if handled {
                 REJECTED.with_borrow_mut(|list| list.retain(|(p, _)| *p != id));
             } else {
-                // With where it was thrown: nothing else will say (no handler ever saw it).
-                let stack = reason
-                    .as_object()
-                    .and_then(|o| o.get::<_, Option<String>>("stack").ok().flatten())
-                    .map(|stack| {
-                        let frames: Vec<&str> =
-                            stack.lines().map(str::trim).filter(|l| l.starts_with("at ")).take(4).collect();
-                        frames.iter().map(|f| format!("\n    {f}")).collect::<String>()
-                    })
-                    .unwrap_or_default();
-                let text = describe(Err::<(), _>(ctx.throw(reason)).catch(&ctx).unwrap_err()) + &stack;
+                let text = describe(Err::<(), _>(ctx.throw(reason)).catch(&ctx).unwrap_err());
                 REJECTED.with_borrow_mut(|list| {
                     // An older entry at this address is a promise that has since been freed (its
                     // memory was reused): nothing can handle it any more, so it must not be
