@@ -399,6 +399,18 @@ section("crypto", () => {
 });
 
 section("smaller things", () => {
+  // Sound and video: nothing plays, but nothing breaks either.
+  const sounds = (window.__sounds = []);
+  const ctx = new AudioContext(), gain = ctx.createGain(), src = ctx.createBufferSource();
+  gain.gain.value = 0.8; src.connect(gain).connect(ctx.destination);
+  src.buffer = ctx.createBuffer(1, 4800, 48000); src.onended = () => sounds.push("buffer ended");
+  src.start();
+  ctx.decodeAudioData(new ArrayBuffer(8)).then((b) => sounds.push("decoded " + (b instanceof AudioBuffer)));
+  const player = document.createElement("audio"); player.src = "/ping.mp3";
+  player.addEventListener("ended", () => sounds.push("element ended " + player.paused));
+  player.play().then(() => sounds.push("play resolved"));
+  eq("audio", [ctx.state, gain.gain.value, typeof ctx.currentTime, player instanceof HTMLMediaElement, player.canPlayType("audio/mpeg"), player.paused, player.src.endsWith("/ping.mp3")],
+    ["running", 0.8, "number", true, "", false, true]);
   const order = [];
   navigator.locks.request("k", async () => { order.push("first in"); await new Promise((r) => setTimeout(r, 30)); order.push("first out"); });
   navigator.locks.request("k", () => { order.push("second"); });
@@ -519,6 +531,7 @@ setTimeout(() => {
     "double speed finished", "finish event", "finish() finished 5000", "finished promise true", "held paused 25 0.75", "midway running true true",
     "onfinish finished opacity=1 transform=none at 60", "starts running opacity= listed=true", "the page's own height stays 2px",
   ]);
+  eq("sounds end", window.__sounds.sort(), ["buffer ended", "decoded true", "element ended true", "play resolved"]);
   eq("SHA-256 of 'abc'", window.__sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   eq("PBKDF2", [window.__pbkdf2, window.__nokey], ["ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43", "NotSupportedError"]);
   console.log("DONE " + count);
