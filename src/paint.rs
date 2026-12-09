@@ -143,6 +143,9 @@ struct Line {
     to: f64,
     at: f64,
     rgb: [u8; 3],
+    /// An edge of a box (a stroked rectangle): drawn with line-drawing characters that join up
+    /// at corners and crossings, so tables and framed boxes come out as outlines.
+    boxed: bool,
 }
 
 /// Per-font info: glyph id -> char, and whether the face is bold.
@@ -165,6 +168,49 @@ impl TermScene<'_> {
     }
 
     /// Records thin solid lines; returns false if the shape should be rasterized instead.
+    /// A thin border around a box (how Blitz draws a uniform one: one stroked rectangle, maybe
+    /// slightly rounded) becomes its four edges as box lines.
+    fn box_outline(&mut self, transform: Affine, paint: &PaintRef<'_>, shape: &impl Shape) -> bool {
+        let Paint::Solid(color) = paint else { return false };
+        let c = color.to_rgba8();
+        let c_ = transform.as_coeffs();
+        if c.a < 40 || c_[1] != 0.0 || c_[2] != 0.0 {
+            return false;
+        }
+        let rect = match (shape.as_rect(), shape.as_rounded_rect()) {
+            (Some(r), _) => r,
+            (None, Some(rr))
+                if rr.radii().as_single_radius().is_some_and(|r| r <= 8.0) || rr.radii().top_left <= 8.0 =>
+            {
+                rr.rect()
+            }
+            _ => return false,
+        };
+        let r = transform.transform_rect_bbox(rect);
+        // Too small to frame anything a terminal can show (a checkbox, a dot).
+        if r.width() < CELL_W * 2.0 || r.height() < CELL_H * 0.9 {
+            return false;
+        }
+        let clip = self.clip();
+        let rgb = [c.r, c.g, c.b];
+        let (x0, x1) = (r.x0.max(clip.x0), r.x1.min(clip.x1));
+        let (y0, y1) = (r.y0.max(clip.y0), r.y1.min(clip.y1));
+        if x0 >= x1 || y0 >= y1 {
+            return true;
+        }
+        for y in [r.y0, r.y1] {
+            if y >= clip.y0 && y <= clip.y1 {
+                self.hlines.push(Line { from: x0, to: x1, at: y, rgb, boxed: true });
+            }
+        }
+        for x in [r.x0, r.x1] {
+            if x >= clip.x0 && x <= clip.x1 {
+                self.vlines.push(Line { from: y0, to: y1, at: x, rgb, boxed: true });
+            }
+        }
+        true
+    }
+
     fn thin_line(&mut self, transform: Affine, paint: &PaintRef<'_>, shape: &impl Shape, stroke_w: f64) -> bool {
         let Paint::Solid(color) = paint else { return false };
         let c = color.to_rgba8();
@@ -182,10 +228,10 @@ impl TermScene<'_> {
         }
         let rgb = [c.r, c.g, c.b];
         if b.height() <= THIN && b.width() >= CELL_W * 0.75 {
-            self.hlines.push(Line { from: b.x0, to: b.x1, at: (b.y0 + b.y1) / 2.0, rgb });
+            self.hlines.push(Line { from: b.x0, to: b.x1, at: (b.y0 + b.y1) / 2.0, rgb, boxed: false });
             true
         } else if b.width() <= THIN && b.height() >= CELL_H * 0.4 {
-            self.vlines.push(Line { from: b.y0, to: b.y1, at: (b.x0 + b.x1) / 2.0, rgb });
+            self.vlines.push(Line { from: b.y0, to: b.y1, at: (b.x0 + b.x1) / 2.0, rgb, boxed: false });
             true
         } else {
             false
@@ -238,6 +284,9 @@ impl PaintScene for TermScene<'_> {
         shape: &impl Shape,
     ) {
         let brush = brush.into();
+        if style.width <= THIN && self.box_outline(transform, &brush, shape) {
+            return;
+        }
         if style.width <= THIN && self.thin_line(transform, &brush, shape, style.width) {
             return;
         }
@@ -601,11 +650,88 @@ fn distance(a: [u8; 3], b: [u8; 3]) -> u32 {
 }
 
 fn is_text(c: &Cell) -> bool {
-    !matches!(c.ch, ' ' | '▀' | '▔' | '▁' | '▏' | '▕' | '─' | '│')
+    !matches!(c.ch, ' ' | '▀' | '▔' | '▁' | '▏' | '▕' | '─' | '│') && !is_box_char(c.ch)
+}
+
+fn is_box_char(c: char) -> bool {
+    matches!(c, '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼')
+}
+
+/// The edges of boxes, as line-drawing characters that meet in corners and crossings: each
+/// line marks the cells it runs through, then each cell takes the character joining the
+/// neighbours its lines lead to. Never over text.
+fn draw_box_lines(grid: &mut Grid, hlines: &[Line], vlines: &[Line]) {
+    let (cols, rows) = (grid.cols, grid.rows);
+    // For each cell: a line running across it, or down it (with that line's colour).
+    let mut across: Vec<Option<[u8; 3]>> = vec![None; cols * rows];
+    let mut down: Vec<Option<[u8; 3]>> = vec![None; cols * rows];
+    let col_of = |x: f64| (x / CELL_W).floor();
+    for l in hlines.iter().filter(|l| l.boxed) {
+        let Some((row, _)) = grid.map.locate(l.at) else { continue };
+        let (c0, c1) = (col_of(l.from).max(0.0) as usize, (col_of(l.to - 0.01).max(0.0) as usize).min(cols - 1));
+        // An edge that lands on a row of text (no room for a row of its own) would run through
+        // the gaps between the words: it is left out.
+        if (c0..=c1).any(|c| is_text(grid.get(c, row))) {
+            continue;
+        }
+        for c in c0..=c1 {
+            across[row * cols + c] = Some(l.rgb);
+        }
+    }
+    for l in vlines.iter().filter(|l| l.boxed) {
+        let col = col_of(l.at - 0.01);
+        if col < 0.0 || col as usize >= cols {
+            continue;
+        }
+        let col = col as usize;
+        let (Some((r0, _)), Some((r1, _))) = (grid.map.locate(l.from), grid.map.locate(l.to)) else { continue };
+        for r in r0..=r1.min(rows - 1) {
+            down[r * cols + col] = Some(l.rgb);
+        }
+    }
+    for row in 0..rows {
+        for col in 0..cols {
+            let i = row * cols + col;
+            let (h, v) = (across[i], down[i]);
+            let Some(rgb) = h.or(v) else { continue };
+            if is_text(&grid.cells[i]) {
+                continue;
+            }
+            let left = h.is_some() && col > 0 && across[i - 1].is_some();
+            let right = h.is_some() && col + 1 < cols && across[i + 1].is_some();
+            let up = v.is_some() && row > 0 && down[i - cols].is_some();
+            let below = v.is_some() && row + 1 < rows && down[i + cols].is_some();
+            let ch = match (up, below, left, right) {
+                (true, true, true, true) => '┼',
+                (true, true, true, false) => '┤',
+                (true, true, false, true) => '├',
+                (false, true, true, true) => '┬',
+                (true, false, true, true) => '┴',
+                (false, true, false, true) => '┌',
+                (false, true, true, false) => '┐',
+                (true, false, false, true) => '└',
+                (true, false, true, false) => '┘',
+                (_, _, true, _) | (_, _, _, true) => '─',
+                (true, _, _, _) | (_, true, _, _) => '│',
+                // A lone cell: a line too short to show which way it runs.
+                _ => {
+                    if h.is_some() {
+                        '─'
+                    } else {
+                        '│'
+                    }
+                }
+            };
+            let cell = &mut grid.cells[i];
+            cell.ch = ch;
+            cell.fg = rgb;
+        }
+    }
 }
 
 fn draw_lines(grid: &mut Grid, hlines: &[Line], vlines: &[Line]) {
-    for l in hlines {
+    draw_box_lines(grid, hlines, vlines);
+    for l in hlines.iter().filter(|l| !l.boxed) {
         let Some((row, frac)) = grid.map.locate(l.at) else { continue };
         let c0 = (l.from / CELL_W).round().max(0.0) as usize;
         let c1 = ((l.to / CELL_W).round() as usize).min(grid.cols);
@@ -638,7 +764,7 @@ fn draw_lines(grid: &mut Grid, hlines: &[Line], vlines: &[Line]) {
             }
         }
     }
-    for l in vlines {
+    for l in vlines.iter().filter(|l| !l.boxed) {
         let col = (l.at / CELL_W).floor();
         if col < 0.0 || col as usize >= grid.cols {
             continue;

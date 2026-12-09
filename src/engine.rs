@@ -1870,6 +1870,24 @@ mod layout_fix_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn bordered_boxes_are_drawn_as_outlines_that_join() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let jar = crate::profile::Profile::ephemeral().cookie_jar("default").unwrap();
+        let cache = Arc::new(crate::cache::HttpCache::disabled());
+        let http = crate::net::client(jar, cache, Arc::new(crate::blocker::Blocker::disabled())).unwrap();
+        let engine = Engine::new(http, tx);
+        let td = "border:1px solid #d0d7de; padding:6px 13px";
+        let html = format!(
+            r#"<body style="margin:0"><table style="border-collapse:collapse; margin-top:20px">
+            <tr><td style="{td}">a</td><td style="{td}">b</td></tr><tr><td style="{td}">c</td><td style="{td}">d</td></tr></table>"#
+        );
+        let mut page = engine.page(&html, &Url::parse("https://lineal.test/").unwrap(), 40, 12);
+        let text = page.paint().text();
+        let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines, ["┌───┬───┐", "│ a │ b │", "├───┼───┤", "│ c │ d │", "└───┴───┘"], "{text}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn text_for_screen_readers_only_stays_out_of_sight() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let jar = crate::profile::Profile::ephemeral().cookie_jar("default").unwrap();
