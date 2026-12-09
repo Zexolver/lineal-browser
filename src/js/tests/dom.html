@@ -33,6 +33,18 @@ section("tree", () => {
   eq("contains", [root.contains($("s1")), $("s1").contains(root), root.contains(root), document.contains(root)], [true, false, true, true]);
   eq("document parts", [document.documentElement.tagName, document.head.tagName, document.body.tagName, document.title], ["HTML", "HEAD", "BODY", "DOM checks"]);
   eq("isConnected", [root.isConnected, document.createElement("p").isConnected], [true, false]);
+  // Walking a tree, with and without a filter.
+  const tree = document.createElement("div"); tree.innerHTML = '<p id="w1">a<b id="w2">b</b></p><!--c--><i id="w3">c</i>tail';
+  const walk = (what, filter) => { const w = document.createTreeWalker(tree, what, filter), out = []; for (let n = w.nextNode(); n; n = w.nextNode()) out.push(n.id || n.data); return out; };
+  eq("TreeWalker.nextNode", [walk(NodeFilter.SHOW_ELEMENT), walk(NodeFilter.SHOW_TEXT), walk(NodeFilter.SHOW_COMMENT), walk().length], [["w1", "w2", "w3"], ["a", "b", "c", "tail"], ["c"], 8]);
+  eq("TreeWalker filters", [walk(NodeFilter.SHOW_ELEMENT, (n) => (n.id === "w1" ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT)),
+    walk(NodeFilter.SHOW_ELEMENT, { acceptNode: (n) => (n.id === "w1" ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT) })], [["w3"], ["w2", "w3"]]);
+  const tw = document.createTreeWalker(tree, NodeFilter.SHOW_ELEMENT);
+  eq("TreeWalker moves", [tw.lastChild().id, tw.previousNode().id, tw.parentNode().id, tw.nextSibling().id, tw.previousSibling().id, tw.firstChild().id, tw.firstChild(), tw.currentNode.id, tw.parentNode().id, tw.parentNode() === tree, tw.parentNode()],
+    ["w3", "w2", "w1", "w3", "w1", "w2", null, "w2", "w1", true, null]);
+  const it = document.createNodeIterator(tree, NodeFilter.SHOW_TEXT), texts = [];
+  for (let n = it.nextNode(); n; n = it.nextNode()) texts.push(n.data);
+  eq("NodeIterator", [texts, it.previousNode().data, it.previousNode().data, it.nextNode().data], [["a", "b", "c", "tail"], "tail", "c", "c"]);
   eq("text", [root.textContent, root.lastChild.data, root.childNodes[1].data, root.lastChild.nodeValue], ["abtail", "tail", "c", "tail"]);
   eq("instanceof", [root instanceof HTMLDivElement, root instanceof HTMLElement, root instanceof Element, root instanceof Node, root instanceof EventTarget, root.lastChild instanceof Text], [true, true, true, true, true, true]);
   eq("compareDocumentPosition", [$("s1").compareDocumentPosition($("s2")) & 4, $("s2").compareDocumentPosition($("s1")) & 2, root.compareDocumentPosition($("s1")) & 16], [4, 2, 16]);

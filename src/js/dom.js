@@ -1102,6 +1102,133 @@
   // The page tree has no fragment nodes, so a fragment is a detached holder element underneath.
   const FRAGMENT = "lineal-fragment";
   const unfragment = (node) => (node && node._name === FRAGMENT && node._owner ? node._owner : node);
+  // Walking a tree while passing over the nodes a filter doesn't want (`document.createTreeWalker`
+  // and `createNodeIterator`). A filter answers 1 to accept a node, 2 to reject it with all that
+  // is inside it, 3 to skip just the node.
+  const ACCEPT = 1, REJECT = 2;
+  class Traversal {
+    constructor(root, whatToShow, filter) {
+      if (!(root instanceof Node)) throw new TypeError("The root must be a node");
+      this.root = root; this.whatToShow = whatToShow === undefined ? 0xffffffff : whatToShow >>> 0; this.filter = filter || null;
+    }
+    _accept(node) {
+      if (!((this.whatToShow >>> (node.nodeType - 1)) & 1)) return 3;
+      const f = this.filter;
+      return f ? (typeof f === "function" ? f(node) : f.acceptNode(node)) : ACCEPT;
+    }
+  }
+  class TreeWalker extends Traversal {
+    constructor(root, whatToShow, filter) { super(root, whatToShow, filter); this.currentNode = root; }
+    parentNode() {
+      for (let n = this.currentNode; n && n !== this.root;) {
+        n = n.parentNode;
+        if (n && this._accept(n) === ACCEPT) return (this.currentNode = n);
+      }
+      return null;
+    }
+    _child(first) {
+      let node = first ? this.currentNode.firstChild : this.currentNode.lastChild;
+      while (node) {
+        const verdict = this._accept(node);
+        if (verdict === ACCEPT) return (this.currentNode = node);
+        if (verdict !== REJECT) { const child = first ? node.firstChild : node.lastChild; if (child) { node = child; continue; } }
+        while (node) {
+          const sibling = first ? node.nextSibling : node.previousSibling;
+          if (sibling) { node = sibling; break; }
+          const parent = node.parentNode;
+          if (!parent || parent === this.root || parent === this.currentNode) return null;
+          node = parent;
+        }
+      }
+      return null;
+    }
+    firstChild() { return this._child(true); }
+    lastChild() { return this._child(false); }
+    _sibling(next) {
+      let node = this.currentNode;
+      if (node === this.root) return null;
+      for (;;) {
+        let sibling = next ? node.nextSibling : node.previousSibling;
+        while (sibling) {
+          node = sibling;
+          const verdict = this._accept(node);
+          if (verdict === ACCEPT) return (this.currentNode = node);
+          sibling = next ? node.firstChild : node.lastChild;
+          if (verdict === REJECT || !sibling) sibling = next ? node.nextSibling : node.previousSibling;
+        }
+        node = node.parentNode;
+        if (!node || node === this.root || this._accept(node) === ACCEPT) return null;
+      }
+    }
+    nextSibling() { return this._sibling(true); }
+    previousSibling() { return this._sibling(false); }
+    previousNode() {
+      let node = this.currentNode;
+      while (node !== this.root) {
+        let sibling = node.previousSibling;
+        while (sibling) {
+          node = sibling;
+          let verdict = this._accept(node);
+          while (verdict !== REJECT && node.lastChild) { node = node.lastChild; verdict = this._accept(node); }
+          if (verdict === ACCEPT) return (this.currentNode = node);
+          sibling = node.previousSibling;
+        }
+        if (node === this.root || !node.parentNode) return null;
+        node = node.parentNode;
+        if (this._accept(node) === ACCEPT) return (this.currentNode = node);
+      }
+      return null;
+    }
+    nextNode() {
+      let node = this.currentNode, verdict = ACCEPT;
+      for (;;) {
+        while (verdict !== REJECT && node.firstChild) {
+          node = node.firstChild;
+          verdict = this._accept(node);
+          if (verdict === ACCEPT) return (this.currentNode = node);
+        }
+        let next = null;
+        for (let up = node; up && up !== this.root; up = up.parentNode) {
+          if (up.nextSibling) { next = up.nextSibling; break; }
+        }
+        if (!next) return null;
+        node = next;
+        verdict = this._accept(node);
+        if (verdict === ACCEPT) return (this.currentNode = node);
+      }
+    }
+  }
+  class NodeIterator extends Traversal {
+    constructor(root, whatToShow, filter) { super(root, whatToShow, filter); this.referenceNode = root; this.pointerBeforeReferenceNode = true; }
+    _step(forward) {
+      let node = this.referenceNode, before = this.pointerBeforeReferenceNode;
+      for (;;) {
+        if (forward) {
+          if (before) before = false;
+          else {
+            // The next node in document order, within the root.
+            let next = node.firstChild;
+            for (let up = node; !next && up && up !== this.root; up = up.parentNode) next = up.nextSibling;
+            if (!next) return null;
+            node = next;
+          }
+        } else if (!before) before = true;
+        else {
+          if (node === this.root) return null;
+          let previous = node.previousSibling;
+          if (previous) while (previous.lastChild) previous = previous.lastChild;
+          node = previous || node.parentNode;
+          if (!node) return null;
+        }
+        if (this._accept(node) === ACCEPT) break;
+      }
+      this.referenceNode = node; this.pointerBeforeReferenceNode = before;
+      return node;
+    }
+    nextNode() { return this._step(true); }
+    previousNode() { return this._step(false); }
+    detach() {}
+  }
   class DocumentFragment extends Node {
     constructor() {
       super();
@@ -1353,16 +1480,8 @@
       };
       return range;
     }
-    createTreeWalker(root, what) {
-      // Enough for the common "visit every node of a kind" use.
-      const all = [];
-      const visit = (n) => { for (const c of n.childNodes) { all.push(c); visit(c); } };
-      visit(root);
-      const mask = what === undefined ? 0xffffffff : what;
-      const keep = all.filter((n) => (mask & (1 << (n.nodeType - 1))) !== 0);
-      let i = -1;
-      return { root, currentNode: root, nextNode() { i++; this.currentNode = keep[i] || this.currentNode; return keep[i] || null; }, previousNode() { i--; return keep[i] || null; } };
-    }
+    createTreeWalker(root, whatToShow, filter) { return new TreeWalker(root, whatToShow, filter); }
+    createNodeIterator(root, whatToShow, filter) { return new NodeIterator(root, whatToShow, filter); }
     getElementById(id) { return wrap(host(OP.BY_ID, String(id))); }
     getElementsByName(name) { return this.querySelectorAll('[name="' + CSS.escape(String(name)) + '"]'); }
     querySelector(sel) { return wrap(host(OP.QUERY, this[ID], String(sel))); }
@@ -2643,7 +2762,7 @@
       IntersectionObserver, ResizeObserver,
       PerformanceObserver: Object.assign(class PerformanceObserver extends Observer {}, { supportedEntryTypes: [] }),
       Node, CharacterData, Text, Comment, Element, HTMLElement, SVGElement, HTMLUnknownElement, DocumentFragment, Document, HTMLDocument: Document,
-      NodeList, HTMLCollection, DOMTokenList, Attr, ShadowRoot, CSSStyleSheet, Notification, Image, Audio, DOMParser, XMLSerializer,
+      NodeList, HTMLCollection, DOMTokenList, Attr, TreeWalker, NodeIterator, ShadowRoot, CSSStyleSheet, Notification, Image, Audio, DOMParser, XMLSerializer,
       Window: function Window() { throw new TypeError("Illegal constructor"); },
       NodeFilter: { SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     }, everywhere, exported));
