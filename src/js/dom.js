@@ -1757,6 +1757,7 @@
     }
     internal.active = to;
     if (fromScript) to ? host(OP.FOCUS, to[ID]) : host(OP.BLUR);
+    noteCaret();
     if (to) {
       if (/^(input|textarea|select)$/.test(to._name)) to._valueAtFocus = to.value;
       to.dispatchEvent(new FocusEvent("focus", { relatedTarget: from }));
@@ -1788,7 +1789,16 @@
     get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
   }
   let selectionChangeQueued = false;
+  // Tells Rust where to draw the caret: only for a collapsed selection in the editing host that
+  // has the focus.
+  const noteCaret = () => {
+    const r = theSelection._range, hostEl = editingHost(internal.active);
+    if (!r || !r.collapsed || !hostEl || !hostEl.contains(r.startContainer)) { host(OP.CARET, null, 0); return; }
+    const [node, offset] = asText(hostEl, [r.startContainer, r.startOffset]);
+    host(OP.CARET, node.nodeType === 3 ? node[ID] : hostEl[ID], node.nodeType === 3 ? offset : 0);
+  };
   const selectionChanged = () => {
+    noteCaret();
     if (selectionChangeQueued) return;
     selectionChangeQueued = true;
     setTimeout(() => { selectionChangeQueued = false; if (document) document.dispatchEvent(new Event("selectionchange")); }, 0);

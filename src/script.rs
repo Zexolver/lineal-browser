@@ -51,6 +51,8 @@ struct State {
     live_sockets: usize,
     /// The page's WebAssembly, once it uses any.
     wasm: Option<Box<crate::wasm::Wasm>>,
+    /// Where the caret is in an element the page edits (see `CARET`).
+    caret: Option<(NodeId, usize)>,
 }
 
 /// Something a page's scripts did to the session history.
@@ -473,6 +475,15 @@ impl js::Host for PageHost<'_> {
             }
             op::BLUR => {
                 self.doc.clear_focus();
+                Value::Undefined
+            }
+            op::CARET => {
+                self.state.caret = match args.first() {
+                    Some(Value::Num(n)) => {
+                        node_id(*n).map(|id| (id, args.get(1).and_then(Value::num).unwrap_or(0.0) as usize))
+                    }
+                    _ => None,
+                };
                 Value::Undefined
             }
             op::EVENT_RESULT => {
@@ -938,6 +949,7 @@ impl Scripting {
             next_socket: 1,
             live_sockets: 0,
             wasm: None,
+            caret: None,
         };
         // The runtime's first act is `dom.js`, which already talks to the page.
         let created = js::with_host(&mut PageHost { doc, state: &mut state }, || (engine.create)());
@@ -1295,6 +1307,11 @@ impl Scripting {
             }
         }
         self.advance(doc);
+    }
+
+    /// Where the caret is in an element the page edits: a text node (or element) and an offset.
+    pub fn caret(&self) -> Option<(NodeId, usize)> {
+        self.state.caret
     }
 
     /// How many WebSockets the page has open (they can bring news at any time).

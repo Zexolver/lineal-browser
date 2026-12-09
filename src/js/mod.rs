@@ -161,6 +161,9 @@ host_ops! {
     BLUR = 65,
     /// `(bool)`: whether the event Rust just had dispatched may still do its usual thing.
     EVENT_RESULT = 66,
+    /// `(text node | element | null, offset)`: where the caret is, in an editable element that
+    /// has the focus (an element: at its start). Null: no caret to show.
+    CARET = 67,
     /// `(script element)`: a script added an external script to the page; fetch and run it.
     RUN_SCRIPT = 70,
     /// `(method, url, "name: value\n..." headers, body | null, body is bytes, credentials, mode) -> id`.

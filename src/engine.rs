@@ -365,6 +365,9 @@ impl Page {
         let mut grid = self.painter.paint(doc, self.cols, self.rows);
         image_placeholders(&self.doc, &mut grid);
         field_placeholders(&self.doc, &mut grid);
+        if let Some(caret) = self.script.as_ref().and_then(|s| s.caret()) {
+            draw_caret(&self.doc, &mut grid, caret);
+        }
         self.map = grid.map.clone();
         grid
     }
@@ -761,6 +764,92 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
                 }
             }
         }
+    }
+}
+
+/// Where (in page coordinates) the caret goes: at a UTF-16 `offset` into a text node, or at the
+/// start of an element's content. Returns the top-left corner and the height.
+fn caret_spot(doc: &BaseDocument, (id, offset): (blitz_dom::NodeId, usize)) -> Option<(f64, f64, f64)> {
+    let node = doc.get_node(id)?;
+    let content_start = |n: &blitz_dom::Node| {
+        let pos = n.absolute_position(0.0, 0.0);
+        let layout = n.final_layout();
+        (
+            pos.x as f64 + (layout.border.left + layout.padding.left) as f64,
+            pos.y as f64 + (layout.border.top + layout.padding.top) as f64,
+        )
+    };
+    let Some(text) = node.text_data() else {
+        let (x, y) = content_start(node);
+        return Some((x, y, CELL_H));
+    };
+    // The offset in the node's text, in bytes.
+    let mut units = 0;
+    let within = text.content.char_indices().find(|(_, c)| {
+        let past = units >= offset;
+        units += c.len_utf16();
+        past
+    });
+    let within = within.map_or(text.content.len(), |(i, _)| i);
+    let root = node.inline_root_ancestor()?;
+    let inline = root.element_data()?.inline_layout_data.as_ref()?;
+    // The inline root's text is its text nodes run together, with white space perhaps collapsed and
+    // line breaks added: walk both, matching characters, to find where this node's offset falls.
+    let laid: Vec<(usize, char)> = inline.text.char_indices().collect();
+    let mut at = 0;
+    let mut stack: Vec<blitz_dom::NodeId> = root.children.iter().rev().copied().collect();
+    let mut found = None;
+    'walk: while let Some(next) = stack.pop() {
+        let Some(n) = doc.get_node(next) else { continue };
+        if n.id != root.id && n.flags.is_inline_root() {
+            continue; // laid out on its own
+        }
+        if let Some(t) = n.text_data() {
+            for (i, ch) in t.content.char_indices() {
+                if n.id == id && i >= within {
+                    found = Some(at);
+                    break 'walk;
+                }
+                let same = |c: char| c == ch || c.to_lowercase().eq(ch.to_lowercase());
+                while at < laid.len() && !same(laid[at].1) && laid[at].1.is_whitespace() && !ch.is_whitespace() {
+                    at += 1;
+                }
+                if at < laid.len() && same(laid[at].1) {
+                    at += 1;
+                }
+            }
+            if n.id == id {
+                found = Some(at);
+                break;
+            }
+        } else {
+            stack.extend(n.children.iter().rev().copied());
+        }
+    }
+    let byte = laid.get(found?).map_or(inline.text.len(), |(b, _)| *b);
+    let layout = &inline.layout;
+    let scale = layout.scale().max(f32::EPSILON) as f64;
+    let caret = parley::Cursor::from_byte_index(layout, byte, parley::Affinity::Downstream).geometry(layout, 1.0);
+    let (x, y) = content_start(root);
+    Some((x + caret.x0 / scale, y + caret.y0 / scale, ((caret.y1 - caret.y0) / scale).max(1.0)))
+}
+
+/// Shows the caret of an element the page edits: the cell it is in, in reverse.
+fn draw_caret(doc: &BaseDocument, grid: &mut Grid, caret: (blitz_dom::NodeId, usize)) {
+    let Some((x, y, height)) = caret_spot(doc, caret) else { return };
+    let mid = y + height / 2.0 - doc.viewport_scroll().y;
+    if mid < 0.0 || mid >= grid.map.end() {
+        return;
+    }
+    let Some((row, _)) = grid.map.locate(mid) else { return };
+    let col = (x / CELL_W).floor().max(0.0) as usize;
+    if col >= grid.cols {
+        return;
+    }
+    let cell = &mut grid.cells[row * grid.cols + col];
+    std::mem::swap(&mut cell.fg, &mut cell.bg);
+    if cell.fg == cell.bg {
+        cell.bg = [cell.fg[0] ^ 0xff, cell.fg[1] ^ 0xff, cell.fg[2] ^ 0xff];
     }
 }
 
@@ -1458,6 +1547,11 @@ mod script_input_tests {
                 "insertText:h,insertText:i,deleteContentBackward,insertParagraph,insertText:x,insertText:y | starth<br>yx | 1"
             ]
         );
+        // The caret is drawn where it is: on the second line, between "y" and "x".
+        let grid = page.paint();
+        let cell = |col: usize, row: usize| &grid.cells[row * grid.cols + col];
+        assert_eq!((cell(0, 1).ch, cell(1, 1).ch), ('y', 'x'));
+        assert_ne!(cell(1, 1).bg, cell(0, 1).bg, "the cell after the caret is shown in reverse");
     }
 
     #[tokio::test(flavor = "current_thread")]
