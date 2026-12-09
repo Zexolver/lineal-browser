@@ -122,6 +122,7 @@ impl Runtime {
         rt.set_memory_limit(MEMORY_LIMIT);
         rt.set_max_stack_size(4 * 1024 * 1024);
         rt.set_loader(Modules, Modules);
+        rt.set_interrupt_handler(Some(Box::new(super::interrupted)));
         rt.set_host_promise_rejection_tracker(Some(Box::new(|ctx, promise, reason, handled| {
             let id = identity(&promise);
             if handled {

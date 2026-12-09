@@ -10,6 +10,7 @@ use blitz_dom::{BaseDocument, LocalName, NodeData, NodeId, QualName, ns};
 use url::Url;
 
 use crate::js::{self, JsError, Value, op};
+use crate::worker::{Worker, WorkerEvent};
 
 /// What survives between host calls.
 struct State {
@@ -36,7 +37,16 @@ struct State {
     /// Answers to `fetch()` calls that the script hasn't collected yet.
     fetches: std::collections::HashMap<u64, Result<FetchResponse, String>>,
     next_fetch: u64,
+    /// The engine this page runs on: its workers get a runtime each of the same kind.
+    engine: js::Engine,
+    workers: std::collections::HashMap<u64, Worker>,
+    next_worker: u64,
+    /// Workers waiting for their script to arrive: id, address, whether it is a module.
+    worker_scripts: Vec<(u64, Url, bool)>,
 }
+
+/// A page may have this many workers at a time (each is a thread and a JavaScript world).
+const MAX_WORKERS: usize = 16;
 
 impl State {
     fn now(&self) -> f64 {
@@ -502,6 +512,50 @@ impl js::Host for PageHost<'_> {
                 self.state.fetcher.set_cookie(&self.state.url, str_arg(args, 0)?);
                 Value::Undefined
             }
+            op::IN_WORKER => Value::Bool(false),
+            op::WORKER_START => {
+                let url = self.state.url.join(str_arg(args, 0)?).map_err(|_| "The worker's address is not valid")?;
+                // A worker runs with the page's rights, so its script must be the page's own.
+                let own = matches!(url.scheme(), "blob" | "data")
+                    || (url.scheme(), url.host_str(), url.port_or_known_default())
+                        == (self.state.url.scheme(), self.state.url.host_str(), self.state.url.port_or_known_default());
+                if !own {
+                    return Err(format!("A worker's script must come from the page's own site, which {url} does not"));
+                }
+                if self.state.workers.len() >= MAX_WORKERS {
+                    return Err("This page has too many workers already".into());
+                }
+                let Some(send) = self.state.fetcher.events() else {
+                    return Err("Workers are not available here".into());
+                };
+                let id = self.state.next_worker;
+                self.state.next_worker += 1;
+                let tell = Box::new(move |event| send(ScriptEvent::Worker { id, event }));
+                let worker = Worker::start(self.state.engine, url.clone(), tell)?;
+                let module = args.get(2).is_some_and(Value::truthy);
+                match args.get(1).and_then(Value::str) {
+                    Some(source) => worker.run(Ok(source.to_owned()), module),
+                    None => {
+                        self.state.worker_scripts.push((id, url.clone(), module));
+                        self.state.fetcher.fetch(url);
+                    }
+                }
+                self.state.workers.insert(id, worker);
+                Value::Num(id as f64)
+            }
+            op::WORKER_POST => {
+                let id = args.first().and_then(Value::num).unwrap_or(0.0) as u64;
+                if let Some(worker) = self.state.workers.get(&id) {
+                    worker.post(str_arg(args, 1)?.to_owned());
+                }
+                Value::Undefined
+            }
+            op::WORKER_STOP => {
+                let id = args.first().and_then(Value::num).unwrap_or(0.0) as u64;
+                self.state.workers.remove(&id);
+                self.state.worker_scripts.retain(|(worker, ..)| *worker != id);
+                Value::Undefined
+            }
             _ => return Err(format!("host call {op} is not available")),
         })
     }
@@ -612,6 +666,8 @@ pub enum ScriptEvent {
     Resource { url: Url, result: Result<String, String> },
     /// A `fetch()` got its answer (or failed, with why).
     Fetched { id: u64, result: Result<FetchResponse, String> },
+    /// One of the page's workers has something to say.
+    Worker { id: u64, event: WorkerEvent },
 }
 
 /// Which requests carry the user's cookies.
@@ -660,6 +716,12 @@ pub trait Fetcher {
     }
 
     fn set_cookie(&self, _url: &Url, _text: &str) {}
+
+    /// A way to hand this page's scripts an event from another thread (its workers use it).
+    /// `None` if nothing here listens for such events.
+    fn events(&self) -> Option<Box<dyn Fn(ScriptEvent) + Send>> {
+        None
+    }
 
     /// Fetches right now, blocking, for a module the engine asks for that wasn't fetched ahead
     /// (one named only at run time by `import(...)`). `None` if blocking isn't possible here.
@@ -710,6 +772,10 @@ impl Scripting {
             event_default: true,
             fetches: std::collections::HashMap::new(),
             next_fetch: 1,
+            engine: *engine,
+            workers: std::collections::HashMap::new(),
+            next_worker: 1,
+            worker_scripts: Vec::new(),
         };
         // The runtime's first act is `dom.js`, which already talks to the page.
         let created = js::with_host(&mut PageHost { doc, state: &mut state }, || (engine.create)());
@@ -990,6 +1056,33 @@ impl Scripting {
     /// Something the scripts were waiting for arrived.
     pub fn on_event(&mut self, doc: &mut BaseDocument, event: ScriptEvent) {
         match event {
+            ScriptEvent::Resource { url, result }
+                if self.state.worker_scripts.iter().any(|(_, wanted, _)| *wanted == url) =>
+            {
+                let State { worker_scripts, workers, .. } = &mut self.state;
+                worker_scripts.retain(|(id, wanted, module)| {
+                    if *wanted != url {
+                        return true;
+                    }
+                    if let Some(worker) = workers.get(id) {
+                        worker.run(result.clone(), *module);
+                    }
+                    false
+                });
+            }
+            ScriptEvent::Worker { id, event } => {
+                let Some(worker) = self.state.workers.get(&id) else { return };
+                worker.heard();
+                match event {
+                    WorkerEvent::Message(data) => {
+                        self.glue(doc, &format!("__lineal.workerEvent({id}, \"message\", {})", json_string(&data)));
+                    }
+                    WorkerEvent::Error(message) => {
+                        self.glue(doc, &format!("__lineal.workerEvent({id}, \"error\", {})", json_string(&message)));
+                    }
+                    WorkerEvent::Console(line) => js::console_push(line.level, line.text),
+                }
+            }
             ScriptEvent::Resource { url, result } => {
                 if self.module_wanted.contains(&url) && !self.state.modules.contains_key(url.as_str()) {
                     self.module_pending = self.module_pending.saturating_sub(1);
@@ -1012,7 +1105,10 @@ impl Scripting {
 
     /// Nothing is left to load or run (timers aside).
     pub fn idle(&self) -> bool {
-        self.loaded && self.queue.is_empty() && self.dynamic.is_empty()
+        self.loaded
+            && self.queue.is_empty()
+            && self.dynamic.is_empty()
+            && !self.state.workers.values().any(Worker::busy)
     }
 
     /// Runs timers that are due.

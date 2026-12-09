@@ -17,6 +17,7 @@ mod paint;
 mod profile;
 mod script;
 mod ui;
+mod worker;
 
 use std::io::{self, Write};
 use std::process::ExitCode;

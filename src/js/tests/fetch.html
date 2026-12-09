@@ -76,6 +76,12 @@ const fails = async (name, promise, kind) => { try { await promise; eq(name, "re
     eq("XMLHttpRequest json", [xj.response.n, xj.status], [3, 200]);
     const xe = await new Promise((resolve) => { const x = new XMLHttpRequest(); x.onerror = () => resolve("error:" + x.status); x.onload = () => resolve("load"); x.open("GET", OTHER + "/closed"); x.send(); });
     eq("XMLHttpRequest blocked by CORS", xe, "error:0");
+
+    // A worker whose script is fetched: the page's own may be, another origin's may not.
+    const answer = await new Promise((resolve) => { const w = new Worker("/worker.js"); w.onmessage = (e) => resolve(e.data); w.onerror = (e) => resolve("error: " + e.message); w.postMessage("hello"); });
+    eq("a worker from a fetched script", answer, "hello from /worker.js undefined");
+    const gone = await new Promise((resolve) => { const w = new Worker("/missing-worker.js"); w.onmessage = () => resolve("ran"); w.onerror = (e) => { e.preventDefault(); resolve("error"); }; });
+    eq("a worker whose script is missing", gone, "error");
   } catch (e) { checks++; console.log("FAIL threw " + e.name + ": " + e.message); }
   console.log("DONE " + checks);
 })();

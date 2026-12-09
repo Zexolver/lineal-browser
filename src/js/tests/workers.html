@@ -1,0 +1,82 @@
+<!doctype html>
+<html><head><title>worker checks</title></head>
+<body>
+<script>
+"use strict";
+// Each check logs one line; the Rust side fails on any line starting with "FAIL". The checks
+// follow the worker's answers, one after another, and "DONE" is logged after the last.
+let count = 0;
+const eq = (name, got, want) => {
+  count++;
+  const g = typeof got === "object" && got !== null ? JSON.stringify(got) : String(got), w = typeof want === "object" && want !== null ? JSON.stringify(want) : String(want);
+  if (g !== w) console.log("FAIL " + name + ": got " + g + ", wanted " + w);
+};
+const source = `
+  "use strict";
+  const hex = (bytes) => Array.from(new Uint8Array(bytes), (x) => x.toString(16).padStart(2, "0")).join("");
+  self.onmessage = (e) => {
+    const d = e.data;
+    if (d.kind === "echo") postMessage({ back: d.value, same: d.value.p === d.value.q });
+    else if (d.kind === "scope") postMessage([typeof document, typeof window, typeof HTMLElement, self === globalThis, self instanceof DedicatedWorkerGlobalScope,
+      self instanceof EventTarget, typeof importScripts, location.protocol, typeof navigator.userAgent, typeof Intl, typeof TextEncoder, typeof fetch]);
+    else if (d.kind === "later") setTimeout(() => postMessage("later, after " + (performance.now() - d.sent >= 0)), 20);
+    else if (d.kind === "hash") crypto.subtle.digest("SHA-256", d.bytes).then((h) => postMessage(hex(h).slice(0, 16)));
+    else if (d.kind === "throw") throw new TypeError("the worker says no");
+    else if (d.kind === "spin") for (;;) {}
+  };
+  addEventListener("message", (e) => { if (e.data.kind === "listener") postMessage("heard by addEventListener too"); });
+  console.log("worker console");
+  postMessage("started");
+`;
+const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
+const shared = { x: 1 };
+const steps = [
+  (data) => {
+    eq("the worker starts and speaks first", data, "started");
+    worker.postMessage({ kind: "echo", value: { n: 1.5, s: "é👍", list: [1, undefined, null, [2]], when: new Date(5), map: new Map([["k", new Set([1])]]),
+      bytes: new Uint8Array([1, 2, 255]), words: new Uint16Array([513]), buffer: new Uint8Array([7, 8]).buffer, big: 10n, nan: NaN, re: /a+/gi, p: shared, q: shared, $: "dollar" } });
+  },
+  (data) => {
+    const v = data.back;
+    eq("values survive the trip there and back", [v.n, v.s, v.list.length, v.list[1], v.list[2], v.list[3][0], v.when instanceof Date && v.when.getTime(), v.map.get("k").has(1),
+      Array.from(v.bytes).join(), v.bytes instanceof Uint8Array, v.words[0], new Uint8Array(v.buffer)[1], typeof v.big, String(v.big), Number.isNaN(v.nan), String(v.re), v.$],
+      [1.5, "é👍", 4, undefined, null, 2, 5, true, "1,2,255", true, 513, 8, "bigint", "10", true, "/a+/gi", "dollar"]);
+    eq("one object sent twice is one object", [data.same, v.p === v.q, v.p === shared], [true, true, false]);
+    worker.postMessage({ kind: "scope" });
+  },
+  (data) => {
+    eq("a worker has no page", data, ["undefined", "undefined", "undefined", true, true, true, "function", "blob:", "string", "object", "function", "function"]);
+    worker.postMessage({ kind: "later", sent: 0 });
+  },
+  (data) => {
+    eq("timers run in a worker", data, "later, after true");
+    worker.postMessage({ kind: "hash", bytes: new TextEncoder().encode("abc") });
+  },
+  (data) => {
+    eq("crypto in a worker", data, "ba7816bf8f01cfea");
+    worker.postMessage({ kind: "listener" });
+  },
+  (data) => {
+    eq("addEventListener in a worker", data, "heard by addEventListener too");
+    worker.postMessage({ kind: "throw" });
+  },
+];
+worker.onmessage = (e) => steps.shift()(e.data);
+worker.addEventListener("error", (e) => {
+  e.preventDefault();
+  eq("an error nobody caught in the worker reaches the page", [/TypeError: the worker says no/.test(e.message), steps.length], [true, 0]);
+  // A worker stuck in a loop can still be ended.
+  worker.postMessage({ kind: "spin" });
+  setTimeout(() => {
+    worker.terminate();
+    worker.postMessage({ kind: "echo", value: {} }); // goes nowhere
+    let refused = "";
+    try { new Worker("https://elsewhere.example/worker.js"); } catch (e) { refused = e.name; }
+    eq("a worker's script must be the page's own", refused, "SecurityError");
+    try { worker.postMessage({ f() {} }); refused = "sent"; } catch (e) { refused = e.name; }
+    eq("functions cannot be sent", refused, "DataCloneError");
+    console.log("DONE " + count);
+  }, 30);
+});
+</script>
+</body></html>

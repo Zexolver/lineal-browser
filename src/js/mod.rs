@@ -176,6 +176,22 @@ host_ops! {
     DIGEST = 12,
     /// `(hash, password bytes, salt bytes, iterations, length) -> key bytes`: PBKDF2 with HMAC.
     PBKDF2 = 13,
+
+    /// `(url, source | null, is module) -> id`: starts a worker. With no source, the script at
+    /// `url` is fetched. `__lineal.workerEvent(id, kind, data)` is called with what it says.
+    WORKER_START = 80,
+    /// `(id, packed value)`: `worker.postMessage(...)`.
+    WORKER_POST = 81,
+    /// `(id)`: `worker.terminate()`.
+    WORKER_STOP = 82,
+    /// `() -> bool`: whether this script runs in a worker rather than a page.
+    IN_WORKER = 83,
+    /// In a worker, `(packed value)`: `postMessage(...)` to the page.
+    WORKER_SEND = 84,
+    /// In a worker: `close()`.
+    WORKER_CLOSE = 85,
+    /// In a worker, `(text)`: an error nothing there handled, for the page to hear of.
+    WORKER_FAIL = 86,
 }
 
 /// For engine backends: what an `import` of `specifier` inside the module `referrer` refers to.
@@ -308,6 +324,7 @@ impl Host for NoPage {
             op::URL_PARSE | op::URL_SET => url_call(op, args),
             op::USER_AGENT => Value::Str(crate::net::USER_AGENT.into()),
             op::ROOT => Value::Null,
+            op::IN_WORKER => Value::Bool(false),
             _ => return Err("this script has no page".into()),
         })
     }
@@ -377,6 +394,8 @@ thread_local! {
     // The host of the script running right now; see `with_host`.
     static HOST: Cell<Option<*mut (dyn Host + 'static)>> = const { Cell::new(None) };
     static IN_ENGINE: Cell<bool> = const { Cell::new(false) };
+    // Set to make the script running on this thread stop where it is; see `interrupt_when`.
+    static INTERRUPT: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { RefCell::new(None) };
     static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -395,6 +414,18 @@ pub fn with_host<R>(host: &mut dyn Host, f: impl FnOnce() -> R) -> R {
     let ptr: *mut (dyn Host + 'static) = unsafe { std::mem::transmute(ptr) };
     let _restore = Restore(HOST.replace(Some(ptr)));
     f()
+}
+
+/// Scripts on this thread are to stop in their tracks once `flag` is set (a worker that was
+/// terminated may be in the middle of a long computation). Engines that can be interrupted
+/// ask [`interrupted`] now and then.
+pub fn interrupt_when(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    INTERRUPT.set(Some(flag));
+}
+
+/// For engine backends: whether the script running on this thread should be abandoned.
+pub fn interrupted() -> bool {
+    INTERRUPT.with_borrow(|flag| flag.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// For engine backends: what their native `__host` function does with the values it was given.
@@ -462,7 +493,7 @@ pub fn host_call(op: u32, args: &[Value]) -> Result<Value, String> {
     })
 }
 
-fn console_push(level: &'static str, text: String) {
+pub(crate) fn console_push(level: &'static str, text: String) {
     CONSOLE.with_borrow_mut(|c| {
         // A script logging in a loop must not eat the machine's memory.
         if c.len() < 10_000 {

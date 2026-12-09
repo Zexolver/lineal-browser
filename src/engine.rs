@@ -939,6 +939,13 @@ impl crate::script::Fetcher for ScriptNet {
         self.net.client.jar.set_from_script(url, text);
     }
 
+    fn events(&self) -> Option<Box<dyn Fn(crate::script::ScriptEvent) + Send>> {
+        let (tx, page) = (self.tx.clone(), self.page);
+        Some(Box::new(move |event| {
+            let _ = tx.send(Msg::Script { page, event });
+        }))
+    }
+
     fn fetch_now(&self, url: &Url) -> Option<Result<String, String>> {
         // Waiting here only works if other threads keep the network moving meanwhile.
         if self.net.rt.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {

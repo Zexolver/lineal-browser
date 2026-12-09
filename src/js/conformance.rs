@@ -152,8 +152,11 @@ pub fn run_pages(engine: &Engine) -> Vec<String> {
         Err(e) => return vec![format!("tokio: {e}")],
     };
     let base = url::Url::parse("https://lineal.test/dir/page.html?x=1").expect("static URL");
-    let pages: [(&str, &str, usize); 2] =
-        [("dom", include_str!("tests/dom.html"), 100), ("scripts", include_str!("tests/scripts.html"), 3)];
+    let pages: [(&str, &str, usize); 3] = [
+        ("dom", include_str!("tests/dom.html"), 100),
+        ("scripts", include_str!("tests/scripts.html"), 3),
+        ("workers", include_str!("tests/workers.html"), 10),
+    ];
     let mut failures = Vec::new();
     for (name, html, checks) in pages {
         let found = runtime.block_on(run_page(engine, html, &base, checks));
@@ -181,7 +184,7 @@ fn run_fetch_page(engine: &Engine, runtime: &tokio::runtime::Runtime) -> Vec<Str
     std::thread::spawn(move || test_server::serve(main, true));
     std::thread::spawn(move || test_server::serve(other, false));
     let url = url::Url::parse(&format!("http://127.0.0.1:{main_port}/?other={other_port}")).expect("local URL");
-    runtime.block_on(run_page(engine, include_str!("tests/fetch.html"), &url, 37))
+    runtime.block_on(run_page(engine, include_str!("tests/fetch.html"), &url, 39))
 }
 
 /// A tiny HTTP server with the routes `tests/fetch.html` uses.
@@ -294,6 +297,12 @@ mod test_server {
                 ("200 OK", "text/plain", cookies, text("in"))
             }
             "/bytes" => ("200 OK", "application/octet-stream", vec![], (0..=255).collect()),
+            "/worker.js" => (
+                "200 OK",
+                "text/javascript",
+                vec![],
+                text("onmessage = (e) => postMessage(e.data + ' from ' + location.pathname + ' ' + typeof document);"),
+            ),
             "/missing" => ("404 Not Found", "text/plain", vec![], text("nope")),
             "/slow" => {
                 std::thread::sleep(std::time::Duration::from_millis(1500));

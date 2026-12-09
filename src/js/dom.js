@@ -6,6 +6,7 @@
 (function (global) {
   "use strict";
   const rawHost = global.__host, OP = global.__OPS;
+  const inWorker = rawHost(OP.IN_WORKER);
   delete global.__host;
   delete global.__OPS;
   // Calls that change the page mark its layout as possibly different (for ResizeObserver).
@@ -65,7 +66,8 @@
       if (frame) text += " (" + frame[1].replace(/^.*\//, "") + ")";
       let handled = false;
       if (typeof global.onerror === "function") handled = global.onerror(text, "", 0, 0, error) === true;
-      if (!handled) host(OP.CONSOLE, "error", "Uncaught " + text);
+      // What nobody in a worker handles is its page's to hear of.
+      if (!handled) inWorker ? host(OP.WORKER_FAIL, text) : host(OP.CONSOLE, "error", "Uncaught " + text);
     } catch (e) { /* reporting must never throw */ }
   };
   const guarded = (fn, self, args) => {
@@ -248,8 +250,8 @@
     "touchstart", "touchend", "touchmove", "transitionend", "animationend", "wheel", "beforeunload", "unload", "hashchange",
     "popstate", "message", "online", "offline", "pagehide", "pageshow", "storage", "visibilitychange", "readystatechange",
     "DOMContentLoaded", "unhandledrejection", "rejectionhandled", "languagechange"];
-  const handlerProps = (proto, skip) => {
-    for (const name of EVENT_NAMES) {
+  const handlerProps = (proto, skip, only) => {
+    for (const name of only || EVENT_NAMES) {
       if (skip && skip.includes(name)) continue;
       Object.defineProperty(proto, "on" + name.toLowerCase(), {
         configurable: true, enumerable: true,
@@ -1243,8 +1245,12 @@
     }
     static canParse(href, base) { return parseURL(href, base) !== null; }
     static parse(href, base) { try { return new URL(href, base); } catch (e) { return null; } }
-    static createObjectURL() { return "blob:lineal/" + Math.random().toString(36).slice(2); }
-    static revokeObjectURL() {}
+    static createObjectURL(blob) {
+      const url = "blob:" + parseURL(host(OP.LOCATION))[8] + "/" + crypto.randomUUID();
+      if (blob instanceof Blob) blobURLs.set(url, blob);
+      return url;
+    }
+    static revokeObjectURL(url) { blobURLs.delete(String(url)); }
     _set(part, value) {
       const packed = host(OP.URL_SET, this._p[0], part, String(value));
       if (packed !== null) this._p = packed.split("\n");
@@ -1990,6 +1996,80 @@
     }
     return out;
   };
+  // What `URL.createObjectURL` handed out addresses for.
+  const blobURLs = new Map();
+  // Values sent between a page and its workers cross as text: JSON, with what JSON cannot say
+  // (undefined, dates, maps, sets, bytes, things referred to twice) spelled out as `{$: kind}`.
+  // Objects are numbered in the order they are met, the same on both sides, for references.
+  const uncloneable = () => new DOMException("The value could not be cloned", "DataCloneError");
+  const pack = (v, seen) => {
+    if (v === undefined) return { $: "u" };
+    if (typeof v === "number" && !Number.isFinite(v)) return { $: "n", v: String(v) };
+    if (typeof v === "bigint") return { $: "i", v: String(v) };
+    if (v === null || typeof v !== "object") { if (typeof v === "function" || typeof v === "symbol") throw uncloneable(); return v; }
+    if (seen.has(v)) return { $: "ref", v: seen.get(v) };
+    if (v instanceof EventTarget || v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet) throw uncloneable();
+    seen.set(v, seen.size);
+    if (v instanceof Date) return { $: "d", v: v.getTime() };
+    if (v instanceof RegExp) return { $: "r", v: v.source, f: v.flags };
+    if (v instanceof ArrayBuffer) return { $: "b", v: bytesToBinary(new Uint8Array(v)) };
+    if (ArrayBuffer.isView(v)) return { $: "t", k: v.constructor.name, v: bytesToBinary(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) };
+    if (v instanceof Blob) return { $: "l", t: v.type, n: v instanceof File ? v.name : undefined, v: bytesToBinary(v._bytes) };
+    if (v instanceof Map) return { $: "m", v: Array.from(v, ([k, x]) => [pack(k, seen), pack(x, seen)]) };
+    if (v instanceof Set) return { $: "s", v: Array.from(v, (x) => pack(x, seen)) };
+    if (v instanceof Error) return { $: "e", n: v.name, m: v.message, s: typeof v.stack === "string" ? v.stack : undefined };
+    if (Array.isArray(v)) return Array.from(v, (x) => pack(x, seen));
+    const out = {};
+    for (const k of Object.keys(v)) out[k] = pack(v[k], seen);
+    return "$" in out ? { $: "o", v: out } : out;
+  };
+  const unpack = (v, met) => {
+    if (v === null || typeof v !== "object") return v;
+    const made = (out) => { met.push(out); return out; };
+    if (Array.isArray(v)) { const out = made([]); for (const x of v) out.push(unpack(x, met)); return out; }
+    const plain = (from) => { const out = made({}); for (const k of Object.keys(from)) out[k] = unpack(from[k], met); return out; };
+    switch (v.$) {
+      case undefined: return plain(v);
+      case "o": return plain(v.v);
+      case "u": return undefined;
+      case "n": return Number(v.v);
+      case "i": return BigInt(v.v);
+      case "ref": return met[v.v];
+      case "d": return made(new Date(v.v));
+      case "r": return made(new RegExp(v.v, v.f));
+      case "b": return made(binaryToBytes(v.v).buffer);
+      case "t": { const bytes = binaryToBytes(v.v), Kind = global[v.k]; return made(v.k === "DataView" ? new DataView(bytes.buffer) : typeof Kind === "function" && Kind.BYTES_PER_ELEMENT ? new Kind(bytes.buffer, 0, bytes.length / Kind.BYTES_PER_ELEMENT) : bytes); }
+      case "l": return made(v.n === undefined ? new Blob([binaryToBytes(v.v)], { type: v.t }) : new File([binaryToBytes(v.v)], v.n, { type: v.t }));
+      case "m": { const out = made(new Map()); for (const [k, x] of v.v) { const key = unpack(k, met); out.set(key, unpack(x, met)); } return out; }
+      case "s": { const out = made(new Set()); for (const x of v.v) out.add(unpack(x, met)); return out; }
+      case "e": { const Kind = typeof global[v.n] === "function" && global[v.n].prototype instanceof Error ? global[v.n] : Error; const out = made(new Kind(v.m)); out.name = v.n; if (v.s) out.stack = v.s; return out; }
+      default: return plain(v);
+    }
+  };
+  const packed = (value) => JSON.stringify(pack(value, new Map()));
+  const unpacked = (text) => unpack(JSON.parse(text), []);
+  // A worker, as its page sees it: a script running on a thread of its own, reached by messages.
+  const workers = new Map();
+  class Worker extends EventTarget {
+    constructor(url, options) {
+      super();
+      const href = new URL(String(url), document ? document.baseURI : host(OP.LOCATION)).href;
+      const blob = blobURLs.get(href);
+      if (href.startsWith("blob:") && !blob) throw new DOMException("There is nothing at " + href, "NetworkError");
+      try { this._id = host(OP.WORKER_START, href, blob ? utf8Decode(blob._bytes) : null, !!(options && options.type === "module")); }
+      catch (e) { throw new DOMException(e.message, "SecurityError"); }
+      workers.set(this._id, this);
+    }
+    postMessage(data) { const text = packed(data); if (workers.has(this._id)) host(OP.WORKER_POST, this._id, text); }
+    terminate() { if (workers.delete(this._id)) host(OP.WORKER_STOP, this._id); }
+  }
+  handlerProps(Worker.prototype, null, ["message", "messageerror", "error"]);
+  const workerEvent = (id, kind, data) => {
+    const worker = workers.get(id);
+    if (!worker) return;
+    if (kind === "message") worker.dispatchEvent(new MessageEvent("message", { data: unpacked(data) }));
+    else if (worker.dispatchEvent(new ErrorEvent("error", { message: data, cancelable: true }))) host(OP.CONSOLE, "error", "Uncaught (in a worker) " + data);
+  };
   const clone = (v, seen) => {
     if (v === null || typeof v !== "object") { if (typeof v === "function" || typeof v === "symbol") throw new DOMException("Could not be cloned", "DataCloneError"); return v; }
     seen = seen || new Map();
@@ -2499,47 +2579,72 @@
   }
   class XMLSerializer { serializeToString(node) { return node.nodeType === 1 ? node.outerHTML : node.nodeType === 9 ? node.documentElement.outerHTML : node.textContent; } }
 
-  // The global object is the window.
-  const windowProto = Object.create(EventTarget.prototype);
-  handlerProps(windowProto, ["error"]);
-  try { Object.setPrototypeOf(global, windowProto); } catch (e) {
-    for (const k of ["addEventListener", "removeEventListener", "dispatchEvent"]) define(global, { [k]: EventTarget.prototype[k] });
-  }
+  // What is the same in a page and in a worker.
+  const everywhere = {
+    self: global, navigator, performance, isSecureContext: true, name: "",
+    structuredClone: (v) => clone(v), reportError: report, btoa, atob,
+    Event, CustomEvent, ErrorEvent, PromiseRejectionEvent, MessageEvent, EventTarget, AbortController, AbortSignal, DOMException,
+    CryptoKey, URL, URLSearchParams, TextEncoder, TextDecoder, MessageChannel, MessagePort,
+    fetch, Headers, Request, Response, XMLHttpRequest, XMLHttpRequestUpload, FormData, Blob, File, FileReader, ReadableStream,
+    crypto, BroadcastChannel,
+  };
   let onerror = null;
   Object.defineProperty(global, "onerror", { configurable: true, get() { return onerror; }, set(f) { onerror = typeof f === "function" ? f : null; } });
-  const local = makeStorage(), session = makeStorage();
-  const getters = {
-    innerWidth: () => viewport()[0], innerHeight: () => viewport()[1], outerWidth: () => viewport()[0], outerHeight: () => viewport()[1],
-    scrollX: () => viewport()[2], scrollY: () => viewport()[3], pageXOffset: () => viewport()[2], pageYOffset: () => viewport()[3],
-    screenX: () => 0, screenY: () => 0, screenLeft: () => 0, screenTop: () => 0,
-  };
-  for (const k of Object.keys(getters)) Object.defineProperty(global, k, { configurable: true, enumerable: true, get: getters[k] });
-  Object.defineProperty(global, "location", { configurable: true, enumerable: true, get() { return location; }, set(v) { host(OP.NAVIGATE, String(v), false); } });
-  define(global, Object.assign({
-    window: global, self: global, top: global, parent: global, frames: global, document, navigator, history, customElements, performance, CSS,
-    localStorage: local, sessionStorage: session, devicePixelRatio: 1, isSecureContext: true, origin: parseURL(host(OP.LOCATION))[8], name: "", closed: false, length: 0,
-    frameElement: null, opener: null,
-    screen: { width: 1280, height: 720, availWidth: 1280, availHeight: 720, colorDepth: 24, pixelDepth: 24, orientation: { type: "landscape-primary", angle: 0, addEventListener() {} } },
-    visualViewport: null,
-    getComputedStyle: (el, pseudo) => computed(el, pseudo),
-    matchMedia: mediaList,
-    getSelection: () => selection,
-    scrollTo() {}, scroll() {}, scrollBy() {}, focus() {}, blur() {}, close() {}, stop() {}, print() {},
-    alert(m) { host(OP.CONSOLE, "info", "alert: " + m); }, confirm() { return false; }, prompt() { return null; },
-    open() { return null; }, postMessage(data) { setTimeout(() => global.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: global.origin, source: global })), 0); },
-    structuredClone: (v) => clone(v), reportError: report, btoa, atob,
-    Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent,
-    PopStateEvent, HashChangeEvent, MessageEvent, CryptoKey, TransitionEvent, AnimationEvent, Animation, KeyframeEffect, AnimationPlaybackEvent, EventTarget, AbortController, AbortSignal, DOMException, MutationObserver,
-    IntersectionObserver, ResizeObserver,
-    PerformanceObserver: Object.assign(class PerformanceObserver extends Observer {}, { supportedEntryTypes: [] }),
-    Node, CharacterData, Text, Comment, Element, HTMLElement, SVGElement, HTMLUnknownElement, DocumentFragment, Document, HTMLDocument: Document,
-    NodeList, HTMLCollection, DOMTokenList, Attr, URL, URLSearchParams, TextEncoder, TextDecoder, MessageChannel, MessagePort,
-    fetch, Headers, Request, Response, XMLHttpRequest, XMLHttpRequestUpload, FormData, Blob, File, FileReader, ReadableStream,
-    crypto, ShadowRoot, CSSStyleSheet, BroadcastChannel, Notification, Image, Audio, DOMParser, XMLSerializer,
-    Window: function Window() { throw new TypeError("Illegal constructor"); },
-    NodeFilter: { SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
-  }, exported));
-  global.Window.prototype = windowProto;
+  if (inWorker) {
+    // The global object of a worker: no window and no document, and `postMessage` reaches the page.
+    class WorkerGlobalScope extends EventTarget { constructor() { throw new TypeError("Illegal constructor"); } }
+    class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
+    handlerProps(DedicatedWorkerGlobalScope.prototype, null, ["message", "messageerror", "unhandledrejection", "rejectionhandled", "online", "offline", "languagechange"]);
+    try { Object.setPrototypeOf(global, DedicatedWorkerGlobalScope.prototype); } catch (e) {
+      for (const k of ["addEventListener", "removeEventListener", "dispatchEvent"]) define(global, { [k]: EventTarget.prototype[k] });
+    }
+    const where = {};
+    ["href", ...urlParts].forEach((part, i) => Object.defineProperty(where, part, { enumerable: true, get() { return parseURL(host(OP.LOCATION))[i]; } }));
+    where.toString = () => host(OP.LOCATION);
+    define(global, Object.assign({
+      location: where, origin: parseURL(host(OP.LOCATION))[8], WorkerGlobalScope, DedicatedWorkerGlobalScope,
+      postMessage(data) { host(OP.WORKER_SEND, packed(data)); },
+      close() { host(OP.WORKER_CLOSE); },
+      importScripts(...urls) { if (urls.length) throw new DOMException("importScripts() is not available yet", "NetworkError"); },
+    }, everywhere));
+  } else {
+    // The global object is the window.
+    const windowProto = Object.create(EventTarget.prototype);
+    handlerProps(windowProto, ["error"]);
+    try { Object.setPrototypeOf(global, windowProto); } catch (e) {
+      for (const k of ["addEventListener", "removeEventListener", "dispatchEvent"]) define(global, { [k]: EventTarget.prototype[k] });
+    }
+    const local = makeStorage(), session = makeStorage();
+    const getters = {
+      innerWidth: () => viewport()[0], innerHeight: () => viewport()[1], outerWidth: () => viewport()[0], outerHeight: () => viewport()[1],
+      scrollX: () => viewport()[2], scrollY: () => viewport()[3], pageXOffset: () => viewport()[2], pageYOffset: () => viewport()[3],
+      screenX: () => 0, screenY: () => 0, screenLeft: () => 0, screenTop: () => 0,
+    };
+    for (const k of Object.keys(getters)) Object.defineProperty(global, k, { configurable: true, enumerable: true, get: getters[k] });
+    Object.defineProperty(global, "location", { configurable: true, enumerable: true, get() { return location; }, set(v) { host(OP.NAVIGATE, String(v), false); } });
+    define(global, Object.assign({
+      window: global, top: global, parent: global, frames: global, document, navigator, history, customElements, performance, CSS,
+      localStorage: local, sessionStorage: session, devicePixelRatio: 1, origin: parseURL(host(OP.LOCATION))[8], closed: false, length: 0,
+      frameElement: null, opener: null,
+      screen: { width: 1280, height: 720, availWidth: 1280, availHeight: 720, colorDepth: 24, pixelDepth: 24, orientation: { type: "landscape-primary", angle: 0, addEventListener() {} } },
+      visualViewport: null,
+      getComputedStyle: (el, pseudo) => computed(el, pseudo),
+      matchMedia: mediaList,
+      getSelection: () => selection,
+      scrollTo() {}, scroll() {}, scrollBy() {}, focus() {}, blur() {}, close() {}, stop() {}, print() {},
+      alert(m) { host(OP.CONSOLE, "info", "alert: " + m); }, confirm() { return false; }, prompt() { return null; },
+      open() { return null; }, postMessage(data) { setTimeout(() => global.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: global.origin, source: global })), 0); },
+      UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent,
+      PopStateEvent, HashChangeEvent, TransitionEvent, AnimationEvent, Animation, KeyframeEffect, AnimationPlaybackEvent, MutationObserver, Worker,
+      IntersectionObserver, ResizeObserver,
+      PerformanceObserver: Object.assign(class PerformanceObserver extends Observer {}, { supportedEntryTypes: [] }),
+      Node, CharacterData, Text, Comment, Element, HTMLElement, SVGElement, HTMLUnknownElement, DocumentFragment, Document, HTMLDocument: Document,
+      NodeList, HTMLCollection, DOMTokenList, Attr, ShadowRoot, CSSStyleSheet, Notification, Image, Audio, DOMParser, XMLSerializer,
+      Window: function Window() { throw new TypeError("Illegal constructor"); },
+      NodeFilter: { SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
+    }, everywhere, exported));
+    global.Window.prototype = windowProto;
+  }
 
   // ---- what Rust calls ----------------------------------------------------------------------
   Object.defineProperty(global, "__lineal", {
@@ -2561,6 +2666,10 @@
       script(id) { internal.currentScript = id === null ? null : wrap(id); },
       // A fetch() got its answer.
       fetched(id) { fetched(id); wake(); },
+      // In a worker: the page sent a message.
+      message(data) { global.dispatchEvent(new MessageEvent("message", { data: unpacked(data) })); wake(); },
+      // In a page: one of its workers sent a message, or failed.
+      workerEvent(id, kind, data) { workerEvent(id, kind, data); wake(); },
       // An external script finished (or could not be loaded): tell whoever is listening on it.
       scriptDone(id, ok) {
         const el = wrap(id);
