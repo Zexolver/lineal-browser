@@ -315,6 +315,11 @@ section("window", () => {
   localStorage.clear();
   eq("storage cleared", [localStorage.length, localStorage.key(0)], [0, null]);
   eq("measure", [typeof $("root").getBoundingClientRect().width, $("root").getBoundingClientRect().width > 0, typeof $("root").offsetHeight], ["number", true, "number"]);
+  const spot = document.createElement("div"); spot.style.cssText = "position:fixed;left:10px;top:10px;width:50px;height:20px;z-index:5"; document.body.appendChild(spot);
+  const ghost = document.createElement("div"); ghost.style.cssText = "position:fixed;left:10px;top:10px;width:50px;height:20px;z-index:6;pointer-events:none"; document.body.appendChild(ghost);
+  const sr = spot.getBoundingClientRect(), sx = sr.x + 20, sy = sr.y + 10;
+  eq("elementFromPoint", [document.elementFromPoint(sx, sy) === spot, document.elementFromPoint(-5, 5), document.elementsFromPoint(sx, sy)[0] === spot, document.elementsFromPoint(sx, sy).includes(document.body)], [true, null, true, true]);
+  spot.remove(); ghost.remove();
   eq("performance", [typeof performance.now(), performance.now() >= 0], ["number", true]);
   performance.clearResourceTimings();
   const mark = performance.mark("began", { startTime: 5, detail: "d" }); performance.mark("ended", { startTime: 12 });

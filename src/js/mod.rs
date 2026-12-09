@@ -171,6 +171,9 @@ host_ops! {
     EVENT_RESULT = 66,
     /// `(condition) -> bool`: whether the style engine supports it, as `@supports (...)` would say.
     CSS_SUPPORTS = 133,
+    /// `(x, y) -> element | null`: the topmost element at a point of the viewport, as clicks
+    /// find it.
+    ELEMENT_FROM_POINT = 134,
     /// `(text)`: put on the system clipboard (the terminal's, through OSC 52).
     CLIPBOARD = 69,
     /// `(text node | element | null, offset)`: where the caret is, in an editable element that

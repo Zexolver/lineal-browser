@@ -225,6 +225,44 @@ pub(crate) fn resolve(doc: &mut BaseDocument) {
     if doc.is_animating() {
         doc.resolve(leap());
     }
+    place_hoisted(doc);
+}
+
+/// Blitz works out where the elements lifted into a stacking context (positioned ones with a
+/// z-index) sit, and the area they cover, before it lays the page out, from the previous
+/// layout: one just added would sit at 0,0 with no size, unseen by clicks (and painted out of
+/// place) until something else restyled the page. This redoes that from the fresh layout.
+fn place_hoisted(doc: &mut BaseDocument) {
+    let roots: Vec<blitz_dom::NodeId> =
+        doc.tree().iter().filter(|(_, n)| n.stacking_context.is_some()).map(|(id, _)| id).collect();
+    for root in roots {
+        let Some(mut context) = doc.get_node_mut(root).and_then(|n| n.stacking_context.take()) else { continue };
+        let tree = doc.tree();
+        for child in context.children.iter_mut() {
+            // The offsets of the boxes between the stacking context and the element.
+            let (mut x, mut y) = (0.0f32, 0.0f32);
+            let mut at = tree.get(child.node_id).and_then(|n| n.layout_parent.get());
+            let mut reached = false;
+            while let Some(id) = at {
+                if id == root {
+                    reached = true;
+                    break;
+                }
+                let Some(node) = tree.get(id) else { break };
+                let (location, scroll) = (node.final_layout().location, node.scroll_offset());
+                x += location.x - scroll.x as f32;
+                y += location.y - scroll.y as f32;
+                at = node.layout_parent.get();
+            }
+            if reached {
+                (child.position.x, child.position.y) = (x, y);
+            }
+        }
+        context.compute_content_size(doc);
+        if let Some(node) = doc.get_node_mut(root) {
+            node.stacking_context = Some(context);
+        }
+    }
 }
 
 fn viewport_px(cols: usize, rows: usize) -> (u32, u32) {

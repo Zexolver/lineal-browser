@@ -1572,7 +1572,7 @@
     get styleSheets() { return []; }
     get parentNode() { return null; }
     getRootNode(options) { return options && options.composed && this.host ? this.host.getRootNode(options) : this; }
-    elementFromPoint() { return null; }
+    elementFromPoint(x, y) { return document.elementFromPoint(x, y); }
     getSelection() { return global.getSelection(); }
   }
   // The CSS object model's rule classes. Rules scripts insert through CSSOM aren't applied, but
@@ -1815,8 +1815,13 @@
     adoptNode(node) { if (node.parentNode) detach(node); return node; }
     hasFocus() { return true; }
     getSelection() { return global.getSelection(); }
-    elementFromPoint() { return null; }
-    elementsFromPoint() { return []; }
+    elementFromPoint(x, y) { return wrap(host(OP.ELEMENT_FROM_POINT, Number(x), Number(y))); }
+    // The topmost element and the elements it sits in (what else overlaps the point is left out).
+    elementsFromPoint(x, y) {
+      const out = [];
+      for (let el = this.elementFromPoint(x, y); el; el = el.parentElement) out.push(el);
+      return out;
+    }
     // Only "copy" does anything: the selected text (or a text field's) goes to the clipboard.
     execCommand(command) {
       if (String(command).toLowerCase() !== "copy" || !activated()) return false;

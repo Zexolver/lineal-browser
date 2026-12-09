@@ -408,6 +408,12 @@ impl js::Host for PageHost<'_> {
                 Value::Bool(self.doc.matches_selector(id, selector).map_err(|_| Self::selector_error(selector))?)
             }
             op::BY_ID => node_value(self.doc.get_element_by_id(str_arg(args, 0)?)),
+            op::ELEMENT_FROM_POINT => {
+                let coord =
+                    |i: usize| args.get(i).and_then(Value::num).filter(|n| n.is_finite()).unwrap_or(-1.0) as f32;
+                self.fresh_layout();
+                node_value(self.doc.element_from_point(coord(0), coord(1)))
+            }
             op::RECT => {
                 let id = id_arg(args, 0)?;
                 self.node(id)?;
