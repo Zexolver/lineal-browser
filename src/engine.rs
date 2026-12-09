@@ -225,7 +225,92 @@ pub(crate) fn resolve(doc: &mut BaseDocument) {
     if doc.is_animating() {
         doc.resolve(leap());
     }
+    fix_containing_blocks(doc);
     place_hoisted(doc);
+}
+
+/// Taffy places an absolutely positioned box against its parent; CSS places it against its
+/// containing block, the nearest positioned ancestor (the page, for a fixed one). Pages count
+/// on the difference: a text field's placeholder is put over it with `top: 0` from inside a
+/// wrapper of its own, and under Taffy alone it lands below the field, where clicking it
+/// misses the field. This moves such boxes to where their containing block puts them (insets
+/// in percent, and widths stretched between two insets, are still worked out from the
+/// parent), and widens the overflow areas between the two so clicks reach them there.
+fn fix_containing_blocks(doc: &mut BaseDocument) {
+    use style::computed_values::position::T as Position;
+    let Some(root) = doc.try_root_element().map(|r| r.id) else { return };
+    let scale = doc.viewport().scale_f64();
+    let positioned = |n: &blitz_dom::Node| n.primary_styles().is_some_and(|s| s.clone_position() != Position::Static);
+    let tree = doc.tree();
+    // (box, its new place, the boxes between it and its containing block)
+    let mut moves = Vec::new();
+    for (id, node) in tree.iter() {
+        let Some(position) = node.primary_styles().map(|s| s.clone_position()) else { continue };
+        if !matches!(position, Position::Absolute | Position::Fixed) {
+            continue;
+        }
+        let Some(parent) = node.layout_parent.get() else { continue };
+        let (mut chain, mut block, mut at) = (Vec::new(), None, Some(parent));
+        while let Some(a) = at {
+            let Some(n) = tree.get(a) else { break };
+            if a == root || (position == Position::Absolute && positioned(n)) {
+                block = Some(n);
+                break;
+            }
+            chain.push(a);
+            at = n.layout_parent.get();
+        }
+        let (Some(block), Some(&first)) = (block, chain.first()) else { continue };
+        let Some(parent_node) = tree.get(first) else { continue };
+        // Where the parent's border box is in the containing block's.
+        let (mut px, mut py) = (0.0f32, 0.0f32);
+        for &a in &chain {
+            let l = tree[a].final_layout().location;
+            px += l.x;
+            py += l.y;
+        }
+        let (inset, own, pl, bl) =
+            (&node.style().inset, node.final_layout(), parent_node.final_layout(), block.final_layout());
+        let (mut x, mut y) = (own.location.x, own.location.y);
+        if !inset.left.is_auto() {
+            x += bl.border.left - pl.border.left - px;
+        } else if !inset.right.is_auto() {
+            x += (bl.size.width - bl.border.right) - (pl.size.width - pl.border.right) - px;
+        }
+        if !inset.top.is_auto() {
+            y += bl.border.top - pl.border.top - py;
+        } else if !inset.bottom.is_auto() {
+            y += (bl.size.height - bl.border.bottom) - (pl.size.height - pl.border.bottom) - py;
+        }
+        if (x, y) != (own.location.x, own.location.y) {
+            moves.push((id, x, y, own.size, chain));
+        }
+    }
+    for (id, x, y, size, chain) in moves {
+        let Some(node) = doc.get_node_mut(id) else { continue };
+        let (dx, dy) = (x - node.final_layout().location.x, y - node.final_layout().location.y);
+        (node.final_layout_mut().location.x, node.final_layout_mut().location.y) = (x, y);
+        node.unrounded_layout_mut().location.x += dx;
+        node.unrounded_layout_mut().location.y += dy;
+        // The box, in the coordinates of each box between it and its containing block.
+        let (mut left, mut top) = (x, y);
+        for a in chain {
+            let Some(n) = doc.get_node_mut(a) else { break };
+            let (right, bottom) = (left + size.width, top + size.height);
+            let layout = n.final_layout_mut();
+            let o = &mut layout.scrollable_overflow_rect;
+            (o.left, o.top, o.right, o.bottom) =
+                (o.left.min(left), o.top.min(top), o.right.max(right), o.bottom.max(bottom));
+            let location = layout.location;
+            let k = n.scrollable_overflow_mut();
+            k.x0 = k.x0.min(left as f64 * scale);
+            k.y0 = k.y0.min(top as f64 * scale);
+            k.x1 = k.x1.max(right as f64 * scale);
+            k.y1 = k.y1.max(bottom as f64 * scale);
+            left += location.x;
+            top += location.y;
+        }
+    }
 }
 
 /// Blitz works out where the elements lifted into a stacking context (positioned ones with a

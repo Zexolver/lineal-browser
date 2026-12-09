@@ -320,6 +320,16 @@ section("window", () => {
   const sr = spot.getBoundingClientRect(), sx = sr.x + 20, sy = sr.y + 10;
   eq("elementFromPoint", [document.elementFromPoint(sx, sy) === spot, document.elementFromPoint(-5, 5), document.elementsFromPoint(sx, sy)[0] === spot, document.elementsFromPoint(sx, sy).includes(document.body)], [true, null, true, true]);
   spot.remove(); ghost.remove();
+  // An absolutely positioned box goes by its containing block (the nearest positioned
+  // ancestor), not by its parent: a placeholder laid over a field from a wrapper of its own.
+  const field = document.createElement("div");
+  field.innerHTML = '<div style="height:30px"></div><div id="cbox" style="position:relative;display:flex;flex-direction:column;height:32px;width:300px"><div id="cfield" style="height:32px"></div><div><span id="cph" style="position:absolute;top:0;left:0;pointer-events:none">placeholder</span></div></div>' +
+    '<div id="cb2" style="position:relative;height:100px;width:200px"><div style="padding:30px"><div id="cbr" style="position:absolute;right:0;bottom:0;width:20px;height:10px"></div></div></div>';
+  document.body.appendChild(field);
+  const rr = (id) => document.getElementById(id).getBoundingClientRect();
+  const [cbox, cph, cb2, cbr] = ["cbox", "cph", "cb2", "cbr"].map(rr);
+  eq("containing block", [cph.y - cbox.y, cph.x - cbox.x, cb2.right - cbr.right, cb2.bottom - cbr.bottom, document.elementFromPoint(cph.x + 3, cph.y + 3) === document.getElementById("cfield")], [0, 0, 0, 0, true]);
+  field.remove();
   eq("performance", [typeof performance.now(), performance.now() >= 0], ["number", true]);
   performance.clearResourceTimings();
   const mark = performance.mark("began", { startTime: 5, detail: "d" }); performance.mark("ended", { startTime: 12 });
