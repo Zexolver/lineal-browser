@@ -529,6 +529,13 @@ section("smaller things", () => {
   setTimeout(() => { box.style.height = "96px"; }, 60);
   window.__visible = [];
   new IntersectionObserver((entries) => { for (const e of entries) window.__visible.push(e.isIntersecting + ":" + e.target.localName); }).observe(box);
+  // Inside a scroller: hidden below, then scrolled into view.
+  const pane = document.createElement("div"); pane.style.cssText = "height: 40px; overflow-y: auto";
+  pane.innerHTML = "<div style='height: 300px'></div><span id='sentinel' style='display:block; height: 10px'>end</span>"; document.body.appendChild(pane);
+  window.__sentinel = [];
+  new IntersectionObserver((entries) => { for (const e of entries) window.__sentinel.push(e.isIntersecting + " " + e.intersectionRatio); }, { root: pane }).observe(pane.lastChild);
+  // (Late enough that the stylesheet this page adds has arrived and the layout is real.)
+  setTimeout(() => { pane.scrollTop = 1000; }, 120);
   // (Last in this section: a stylesheet on its way holds styling back until it arrives.)
   // What a bundler runtime does to load a CSS chunk, and what code does to wait for an image.
   const loads = (window.__loads = []);
@@ -574,6 +581,7 @@ setTimeout(() => {
   eq("added stylesheets and images report load", window.__loads.sort(), ["image", "stylesheet"]);
   eq("ResizeObserver reports the size, then the change", window.__sizes.filter((s) => s !== "0x0"), ["200x48", "200x96"]);
   eq("IntersectionObserver reports once", window.__visible, ["true:div"]);
+  eq("IntersectionObserver follows scrolling", window.__sentinel, ["false 0", "true 1"]);
   eq("transitionend, with the style already at its end", window.__ended, ["opacity:1"]);
   eq("animations", window.__animation.sort(), [
     "by hand cancelled idle width=\"\"", "by hand idle null", "by hand over width=20px after 40", "by hand started running true", "cancelled AbortError",

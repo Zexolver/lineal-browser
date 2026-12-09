@@ -683,6 +683,7 @@
     if (scrollPending.has(target)) return;
     scrollPending.add(target);
     setTimeout(() => { scrollPending.delete(target); target.dispatchEvent(new Event("scroll", { bubbles: target === document })); }, 0);
+    scheduleResizeCheck();
   };
   const scrollElement = (el, x, y, relative) => {
     const before = scrollInfo(el);
@@ -2021,6 +2022,7 @@
       const event = new Event("scroll", { bubbles: at === document });
       event.isTrusted = true;
       at.dispatchEvent(event);
+      scheduleResizeCheck();
       return true;
     }
     const Cls = /^(click|dblclick|mouse|contextmenu)/.test(type) ? MouseEvent : /^pointer/.test(type) ? PointerEvent : /^key/.test(type) ? KeyboardEvent : type === "input" ? InputEvent : Event;
@@ -2540,6 +2542,7 @@
     const touched = layoutChanged;
     layoutChanged = false;
     let reported = false;
+    checkIntersections();
     for (const ob of Array.from(resizeObservers)) {
       const entries = [];
       for (const [el, last] of ob._targets) {
@@ -2554,10 +2557,11 @@
     // Sizes also change without any script touching the page (a stylesheet arriving), so look
     // again now and then: soon after activity, rarely when all is quiet.
     resizePause = touched || reported ? 250 : Math.min(resizePause * 2, 4000);
-    if (resizeObservers.size && !resizeCheck) resizeCheck = addTimer(checkResizes, resizePause, [], false);
+    if ((resizeObservers.size || intersectionObservers.size) && !resizeCheck) resizeCheck = addTimer(checkResizes, resizePause, [], false);
   };
+  // (Size and visibility observers are checked together.)
   const scheduleResizeCheck = () => {
-    if (!resizeObservers.size || resizeCheck === -1) return;
+    if ((!resizeObservers.size && !intersectionObservers.size) || resizeCheck === -1) return;
     // A check is waiting already: bring it forward.
     if (resizeCheck) timers.delete(resizeCheck);
     resizeCheck = -1; // (adding the timer calls `wake`, which comes back here)
@@ -2571,19 +2575,59 @@
   }
   // Everything in the page counts as in view (there is no telling what a terminal has scrolled
   // to that would be worth withholding content for): each observed element is reported once.
-  class IntersectionObserver {
-    constructor(cb, options) { this._cb = cb; this.root = (options && options.root) || null; this.rootMargin = (options && options.rootMargin) || "0px"; this.thresholds = [].concat((options && options.threshold) || 0); this._seen = new Set(); }
-    observe(el) {
-      if (this._seen.has(el)) return;
-      this._seen.add(el);
-      addTimer(() => {
-        if (!this._seen.has(el)) return;
-        const r = rect(el);
-        guarded(this._cb, this, [[{ target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: r, intersectionRect: r, rootBounds: null, time: host(OP.NOW) }], this]);
-      }, 0, [], false);
+  // Whether elements show within a root (the viewport, or an element), worked out from the
+  // layout after the page changes or scrolls; ancestors that scroll clip what shows of them.
+  const intersectionObservers = new Set();
+  const margins = (text, w, h) => {
+    const parts = String(text || "0px").trim().split(/\s+/).map((p, i) => (p.endsWith("%") ? (parseFloat(p) / 100) * (i % 2 ? w : h) : parseFloat(p) || 0));
+    const [t, r = t, b = t, l = r] = parts;
+    return [t, r, b, l];
+  };
+  const clipBy = (a, b) => ({ left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
+  const areaOf = (r) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
+  const checkIntersections = () => {
+    for (const ob of Array.from(intersectionObservers)) {
+      const entries = [];
+      const [vw, vh] = viewport();
+      // An element root shows its padding box.
+      let root = { left: 0, top: 0, right: vw, bottom: vh };
+      if (ob.root && ob.root[ID] !== undefined && ob.root !== document) {
+        const r = rect(ob.root), info = scrollInfo(ob.root);
+        root = { left: r.left + info[6], top: r.top + info[7], right: r.left + info[6] + info[4], bottom: r.top + info[7] + info[5] };
+      }
+      const [mt, mr, mb, ml] = margins(ob.rootMargin, root.right - root.left, root.bottom - root.top);
+      root = { left: root.left - ml, top: root.top - mt, right: root.right + mr, bottom: root.bottom + mb };
+      for (const [el, last] of ob._targets) {
+        const box = rect(el);
+        let shown = connected(el) && (!ob.root || ob.root === document || ob.root.contains(el)) ? clipBy(box, root) : { left: 0, top: 0, right: 0, bottom: 0 };
+        for (let up = el.parentElement; up && up !== ob.root && up !== document.documentElement && areaOf(shown) > 0; up = up.parentElement) {
+          const info = scrollInfo(up);
+          if (info[3] > info[5] || info[2] > info[4]) { const r = rect(up); shown = clipBy(shown, { left: r.left + info[6], top: r.top + info[7], right: r.left + info[6] + info[4], bottom: r.top + info[7] + info[5] }); }
+        }
+        const area = areaOf(box), seen = areaOf(shown);
+        const touching = connected(el) && shown.right >= shown.left && shown.bottom >= shown.top && (seen > 0 || (area === 0 && areaOf(root) > 0 && box.left >= root.left && box.right <= root.right && box.top >= root.top && box.bottom <= root.bottom));
+        const ratio = area > 0 ? seen / area : touching ? 1 : 0;
+        // Which threshold the ratio has reached: a change of that is what gets reported.
+        const step = touching ? ob.thresholds.filter((t) => ratio >= t).length : -1;
+        if (last !== null && last === step) continue;
+        ob._targets.set(el, step);
+        const visible = { x: shown.left, y: shown.top, left: shown.left, top: shown.top, right: Math.max(shown.left, shown.right), bottom: Math.max(shown.top, shown.bottom), width: Math.max(0, shown.right - shown.left), height: Math.max(0, shown.bottom - shown.top) };
+        entries.push({ target: el, isIntersecting: touching, intersectionRatio: ratio, boundingClientRect: box, intersectionRect: touching ? visible : { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+          rootBounds: { x: root.left, y: root.top, left: root.left, top: root.top, right: root.right, bottom: root.bottom, width: root.right - root.left, height: root.bottom - root.top }, time: host(OP.NOW) });
+      }
+      if (entries.length) guarded(ob._cb, ob, [entries, ob]);
     }
-    unobserve(el) { this._seen.delete(el); }
-    disconnect() { this._seen.clear(); }
+  };
+  class IntersectionObserver {
+    constructor(cb, options) {
+      options = options || {};
+      this._cb = cb; this.root = options.root || null; this.rootMargin = options.rootMargin || "0px 0px 0px 0px"; this.scrollMargin = options.scrollMargin || "0px";
+      this.thresholds = [].concat(options.threshold === undefined ? 0 : options.threshold).map(Number).sort((a, b) => a - b);
+      this._targets = new Map(); this.delay = 0; this.trackVisibility = false;
+    }
+    observe(el) { if (!el || el[ID] === undefined) throw new TypeError("IntersectionObserver.observe needs an Element"); if (!this._targets.has(el)) this._targets.set(el, null); intersectionObservers.add(this); scheduleResizeCheck(); }
+    unobserve(el) { this._targets.delete(el); if (!this._targets.size) intersectionObservers.delete(this); }
+    disconnect() { this._targets.clear(); intersectionObservers.delete(this); }
     takeRecords() { return []; }
   }
   const CSS = {
