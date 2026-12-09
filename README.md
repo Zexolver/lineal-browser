@@ -13,8 +13,9 @@ Built with [tokio](https://tokio.rs), [ratatui](https://ratatui.rs) and
 [Blitz](https://github.com/DioxusLabs/blitz) (Stylo + Taffy + Parley), plus rustls for HTTPS.
 Pure Rust apart from `ring`'s crypto.
 
-> **Status: early alpha.** JavaScript is partly there in the builds that have an engine (inline scripts,
-> the DOM, events, timers; see below), images show as placeholders, one tab.
+> **Status: early alpha.** JavaScript runs in the builds that have an engine (the downloads do,
+> except those marked `nojs`; see below): enough for GitHub signed out, not yet for everything.
+> Images show as placeholders, one tab.
 
 ## Features
 
@@ -41,9 +42,10 @@ written once, in JavaScript (`src/js/dom.js`), over a handful of calls into Rust
 behave the same. So far: classic scripts (inline and external), the DOM, events, custom elements,
 shadow roots (kept, not drawn), mutation observers, timers, `fetch`/`XMLHttpRequest` with the
 same-origin and CORS rules, cookies, `crypto`, `Intl` (English output), the user's clicks and typing
-delivered to scripts, and on QuickJS ES modules with import maps and dynamic `import()`. With that
-GitHub's own scripts run and Fluxer gets to its sign-in screen. Still to come: IndexedDB and
-persistent storage, WebSocket. (Brimstone can only load modules from disk, so its build runs
+delivered to scripts, Web Workers, in-page history (`pushState`, Back and Forward), and on QuickJS
+ES modules with import maps and dynamic `import()`. With that GitHub works signed out (its tabs,
+issue lists and issues, back and forward) and Fluxer's sign-in goes through to its server. Still to
+come: WebSocket, WebAssembly, IndexedDB and persistent storage. (Brimstone can only load modules from disk, so its build runs
 `nomodule` fallbacks and skips module scripts for now; it is kept as a backup.)
 
 | Build | Engine | How to build |
