@@ -39,10 +39,12 @@ Two JavaScript engines are wired in behind one small interface, each as a build 
 can be compared as support grows. What pages see (`document`, elements, events, timers, URLs...) is
 written once, in JavaScript (`src/js/dom.js`), over a handful of calls into Rust, so both engines
 behave the same. So far: classic scripts (inline and external), the DOM, events, custom elements,
-mutation observers, timers, `fetch`/`XMLHttpRequest` with the same-origin and CORS rules, cookies,
-and on QuickJS ES modules with import maps and dynamic `import()`. Still to come: persistent
-storage, WebSocket, and delivering the user's clicks and typing to scripts. (Brimstone can only
-load modules from disk, so its build runs `nomodule` fallbacks and skips module scripts for now.)
+shadow roots (kept, not drawn), mutation observers, timers, `fetch`/`XMLHttpRequest` with the
+same-origin and CORS rules, cookies, `crypto`, `Intl` (English output), the user's clicks and typing
+delivered to scripts, and on QuickJS ES modules with import maps and dynamic `import()`. With that
+GitHub's own scripts run and Fluxer gets to its sign-in screen. Still to come: IndexedDB and
+persistent storage, WebSocket. (Brimstone can only load modules from disk, so its build runs
+`nomodule` fallbacks and skips module scripts for now; it is kept as a backup.)
 
 | Build | Engine | How to build |
 |---|---|---|

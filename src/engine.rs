@@ -287,6 +287,11 @@ impl Page {
         self.script.as_ref().map(|s| s.location())
     }
 
+    /// A script asked to go to another page (see [`Page::take_script_navigation`]).
+    pub fn script_navigation_pending(&self) -> bool {
+        self.script.as_ref().is_some_and(|s| s.navigation_pending())
+    }
+
     /// Where a script asked to go (`location = ...`), and whether that replaces this page in history.
     pub fn take_script_navigation(&mut self) -> Option<(Url, bool)> {
         self.script.as_mut().and_then(|s| s.take_navigation())

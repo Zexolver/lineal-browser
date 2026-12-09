@@ -396,67 +396,82 @@ async fn dump(
         }
     }
     let client = net::client(jar.clone(), cache, blocker.clone()).map_err(|e| e.to_string())?;
-    let doc = loop {
-        if pages::is_internal(&req.url) {
-            match pages::about(&req.url, search) {
-                pages::About::Page(doc) => break doc,
-                pages::About::Redirect(url) => req = Request::get(url),
-            }
-            continue;
-        }
-        match net::fetch(&client, &req).await? {
-            Outcome::Doc(doc) => break doc,
-            Outcome::Downloaded { path, bytes } => {
-                eprintln!("Downloaded {} ({})", path.display(), app::human_size(bytes));
-                return Ok(());
-            }
-        }
-    };
-    let _ = jar.save();
-    let mut out = io::stdout().lock();
-    if *output == Output::Source {
-        return out.write_all(doc.text.as_bytes()).map_err(|e| e.to_string());
-    }
     let cols = width.or_else(|| crossterm::terminal::size().ok().map(|(w, _)| w as usize)).unwrap_or(100);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let engine = engine::Engine::new(client, tx).with_js(js, true);
-    let html = if doc.is_html() { doc.text.clone() } else { pages::plain_text(&doc.text) };
-    let mut page = engine.page(&html, &doc.url, cols, 50);
-    // Let the page settle: wait for what it asks of the network, let its timers run, and go
-    // round again if those timers asked for more (an app fetching its next piece). Page time
-    // passes at the real pace while the network is busy, so timers and requests interleave as
-    // they would live; once it is quiet, two more (virtual) seconds are allowed to pass.
-    let deadline = Instant::now() + Duration::from_secs(25);
-    let mut last = Instant::now();
-    let mut quiet_ms = 0.0;
-    while Instant::now() < deadline {
-        if engine.pending() > 0 || !page.scripts_idle() {
-            let next = tokio::time::timeout(Duration::from_millis(20), rx.recv()).await;
-            if let Ok(Some(app::Msg::Script { page: id, event })) = next
-                && id == page.id()
-            {
-                page.script_event(event);
+    let engine = engine::Engine::new(client.clone(), tx).with_js(js, true);
+    let mut out = io::stdout().lock();
+    // A page's scripts may send the browser elsewhere (`location.replace(...)`); follow that a
+    // few times, as the browser itself would.
+    let mut hops = 0;
+    let mut page = loop {
+        let doc = loop {
+            if pages::is_internal(&req.url) {
+                match pages::about(&req.url, search) {
+                    pages::About::Page(doc) => break doc,
+                    pages::About::Redirect(url) => req = Request::get(url),
+                }
+                continue;
             }
-            page.pass_script_time(last.elapsed().as_secs_f64() * 1000.0);
+            match net::fetch(&client, &req).await? {
+                Outcome::Doc(doc) => break doc,
+                Outcome::Downloaded { path, bytes } => {
+                    eprintln!("Downloaded {} ({})", path.display(), app::human_size(bytes));
+                    return Ok(());
+                }
+            }
+        };
+        let _ = jar.save();
+        if *output == Output::Source {
+            return out.write_all(doc.text.as_bytes()).map_err(|e| e.to_string());
+        }
+        let html = if doc.is_html() { doc.text.clone() } else { pages::plain_text(&doc.text) };
+        let mut page = engine.page(&html, &doc.url, cols, 50);
+        // Let the page settle: wait for what it asks of the network, let its timers run, and go
+        // round again if those timers asked for more (an app fetching its next piece). Page
+        // time passes at the real pace while the network is busy, so timers and requests
+        // interleave as they would live; once it is quiet, two more (virtual) seconds pass.
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut last = Instant::now();
+        let mut quiet_ms = 0.0;
+        while Instant::now() < deadline && !page.script_navigation_pending() {
+            if engine.pending() > 0 || !page.scripts_idle() {
+                let next = tokio::time::timeout(Duration::from_millis(20), rx.recv()).await;
+                if let Ok(Some(app::Msg::Script { page: id, event })) = next
+                    && id == page.id()
+                {
+                    page.script_event(event);
+                }
+                page.pass_script_time(last.elapsed().as_secs_f64() * 1000.0);
+                last = Instant::now();
+                quiet_ms = 0.0;
+                continue;
+            }
+            // Answers that arrived while nothing seemed pending.
+            while let Ok(msg) = rx.try_recv() {
+                if let app::Msg::Script { page: id, event } = msg
+                    && id == page.id()
+                {
+                    page.script_event(event);
+                }
+            }
+            if quiet_ms >= 2000.0 {
+                break;
+            }
+            page.pass_script_time(100.0);
+            quiet_ms += 100.0;
             last = Instant::now();
-            quiet_ms = 0.0;
-            continue;
         }
-        // Answers that arrived while nothing seemed pending.
-        while let Ok(msg) = rx.try_recv() {
-            if let app::Msg::Script { page: id, event } = msg
-                && id == page.id()
-            {
-                page.script_event(event);
+        match page.take_script_navigation() {
+            Some((url, _)) if hops < 5 => {
+                hops += 1;
+                if console {
+                    eprintln!("lineal: [info] the page went on to {url}");
+                }
+                req = Request::get(url);
             }
+            _ => break page,
         }
-        if quiet_ms >= 2000.0 {
-            break;
-        }
-        page.pass_script_time(100.0);
-        quiet_ms += 100.0;
-        last = Instant::now();
-    }
+    };
     tokio::time::sleep(Duration::from_millis(50)).await;
     if let Some(code) = &args.js {
         page.run_script(code);

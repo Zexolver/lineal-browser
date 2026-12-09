@@ -196,10 +196,34 @@ fn with_current_host<R>(f: impl FnOnce(&mut dyn Host) -> R) -> Option<R> {
     Some(result)
 }
 
-/// The script every runtime starts with: the host-call table, then `dom.js`.
+/// The script every runtime starts with: `Intl` (engines here come without it), the host-call
+/// table, then `dom.js`.
 pub fn bootstrap() -> String {
     let table: Vec<String> = OP_TABLE.iter().map(|(name, n)| format!("{name}:{n}")).collect();
-    format!("globalThis.__OPS={{{}}};\n{}", table.join(","), include_str!("dom.js"))
+    let zone: String = local_time_zone().chars().filter(|c| c.is_ascii_alphanumeric() || "/_+-".contains(*c)).collect();
+    format!(
+        "globalThis.__intlHost={{timeZone:\"{zone}\"}};\n{}\nglobalThis.__OPS={{{}}};\n{}",
+        include_str!("intl.js"),
+        table.join(","),
+        include_str!("dom.js")
+    )
+}
+
+/// The machine's time zone by name ("Europe/Berlin"), as far as it can be told without extra
+/// libraries; `UTC` otherwise. (The engine does the actual local-time arithmetic.)
+fn local_time_zone() -> String {
+    if let Ok(tz) = std::env::var("TZ") {
+        let tz = tz.trim_start_matches(':');
+        if !tz.is_empty() && !tz.starts_with('/') {
+            return tz.to_owned();
+        }
+    }
+    std::fs::read_link("/etc/localtime")
+        .ok()
+        .and_then(|path| path.to_str().and_then(|p| p.split("zoneinfo/").nth(1)).map(str::to_owned))
+        .or_else(|| std::fs::read_to_string("/etc/timezone").ok().map(|s| s.trim().to_owned()))
+        .filter(|zone| !zone.is_empty())
+        .unwrap_or_else(|| "UTC".into())
 }
 
 /// URL host calls, the same for every host. `[href, protocol, host, hostname, port, pathname,

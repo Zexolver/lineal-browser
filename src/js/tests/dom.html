@@ -330,6 +330,32 @@ section("crypto", () => {
   });
 });
 
+section("smaller things", () => {
+  const order = [];
+  navigator.locks.request("k", async () => { order.push("first in"); await new Promise((r) => setTimeout(r, 30)); order.push("first out"); });
+  navigator.locks.request("k", () => { order.push("second"); });
+  navigator.locks.request("k", { ifAvailable: true }, (lock) => { order.push("if available: " + lock); });
+  window.__locks = order;
+  const a = new BroadcastChannel("c"), b = new BroadcastChannel("c"), other = new BroadcastChannel("d");
+  const got = []; b.onmessage = (e) => got.push("b:" + e.data.x); a.onmessage = () => got.push("a (the sender must not hear itself)"); other.onmessage = () => got.push("d (another channel)");
+  a.postMessage({ x: 1 }); window.__channel = got;
+  eq("Notification", [Notification.permission, typeof Notification.requestPermission], ["denied", "function"]);
+  const img = new Image(3, 4);
+  eq("Image", [img instanceof HTMLImageElement, img.width, img.localName], [true, 3, "img"]);
+  window.__img = "no load yet"; img.onload = () => { window.__img = "loaded"; }; img.src = "/x.png";
+  const parsed = new DOMParser().parseFromString("<title>T</title><p id='p' class='c'>x <b>y</b></p>", "text/html");
+  eq("DOMParser", [parsed.title, parsed.querySelector("#p").textContent, parsed.getElementById("p").className, parsed.querySelectorAll("b").length], ["T", "x y", "c", 1]);
+  eq("XMLSerializer", new XMLSerializer().serializeToString(parsed.querySelector("b")), "<b>y</b>");
+  eq("media elements", [typeof document.createElement("video").play, document.createElement("audio").canPlayType("audio/mp3")], ["function", ""]);
+  eq("storage estimate", typeof navigator.storage.estimate, "function");
+  // What a bundler runtime does to load a CSS chunk, and what code does to wait for an image.
+  const loads = (window.__loads = []);
+  const sheet = document.createElement("link"); sheet.rel = "stylesheet"; sheet.href = "data:text/css,p{}";
+  sheet.onload = () => loads.push("stylesheet"); document.head.appendChild(sheet);
+  const pic = document.createElement("img"); pic.addEventListener("load", () => loads.push("image")); pic.src = "/a.png"; document.body.appendChild(pic);
+  const never = document.createElement("link"); never.rel = "stylesheet"; never.href = "data:text/css,p{}"; never.onload = () => loads.push("NOT IN THE PAGE");
+});
+
 // Things that finish later: checked from the load event and from timers.
 const mutations = [];
 const observer = new MutationObserver((records) => { for (const r of records) mutations.push(r.type + (r.attributeName ? ":" + r.attributeName + "=" + r.oldValue : "") + (r.addedNodes.length ? "+" + r.addedNodes.length : "") + (r.removedNodes.length ? "-" + r.removedNodes.length : "")); });
@@ -360,6 +386,10 @@ setTimeout(() => {
   eq("MutationObserver records", mutations, ["attributes:a=null", "attributes:a=1", "childList+1", "childList+1", "characterData", "childList-1"]);
   eq("order of async work", timeline, ["micro", "dcl:interactive", "load:complete", "t0", "port:9", "args:xy", "t20", "i1", "raf:number", "i2"]);
   eq("whenDefined", window.__late(), "defined");
+  eq("locks run one at a time, in order", window.__locks, ["first in", "if available: null", "first out", "second"]);
+  eq("BroadcastChannel", window.__channel, ["b:1"]);
+  eq("a detached image reports itself loaded", window.__img, "loaded");
+  eq("added stylesheets and images report load", window.__loads.sort(), ["image", "stylesheet"]);
   eq("SHA-256 of 'abc'", window.__sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   console.log("DONE " + count);
 }, 200);

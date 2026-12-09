@@ -737,6 +737,7 @@ impl Scripting {
         for node in std::mem::take(&mut self.state.requested) {
             let src = doc.get_node(node).and_then(|n| n.attr(LocalName::from("src")));
             let Some(url) = src.and_then(|s| self.state.url.join(s).ok()) else { continue };
+            self.glue(doc, &format!("console.debug({})", json_string(&format!("script requested {url}"))));
             self.dynamic.push(Queued { node, module: false, src: Some(url.clone()), dynamic: true });
             if !self.arrived.contains_key(&url) {
                 self.state.fetcher.fetch(url);
@@ -825,6 +826,13 @@ impl Scripting {
 
     /// Runs every script whose turn has come and whose text is here; then, once, the load events.
     fn advance(&mut self, doc: &mut BaseDocument) {
+        // The page is on its way elsewhere: nothing more of it needs to load or run.
+        if self.state.navigate.is_some() {
+            self.queue.clear();
+            self.dynamic.clear();
+            self.loaded = true;
+            return;
+        }
         // Scripts added by scripts run as soon as they arrive.
         let mut i = 0;
         while i < self.dynamic.len() {
@@ -853,6 +861,9 @@ impl Scripting {
             };
             let queued = self.queue.pop_front().expect("front exists");
             self.run(doc, queued, text);
+            if self.state.navigate.is_some() {
+                return self.advance(doc); // it asked to leave: stop here
+            }
         }
         if !self.loaded {
             self.loaded = true;
@@ -891,6 +902,13 @@ impl Scripting {
             return;
         }
         let external = queued.src.is_some();
+        if external {
+            let kind = if queued.dynamic { "added script" } else { "script" };
+            self.glue(
+                doc,
+                &format!("console.debug({})", json_string(&format!("{kind} {name} ({} bytes)", source.len()))),
+            );
+        }
         // (`document.currentScript` is null while a module runs.)
         self.glue(
             doc,
@@ -1013,6 +1031,10 @@ impl Scripting {
     /// The page's address as scripts see it (`history.pushState` changes it without loading).
     pub fn location(&self) -> &Url {
         &self.state.url
+    }
+
+    pub fn navigation_pending(&self) -> bool {
+        self.state.navigate.is_some()
     }
 
     /// Where a script asked to navigate, if it did.

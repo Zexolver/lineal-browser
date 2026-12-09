@@ -8,7 +8,8 @@ type Outcome = (Result<(), JsError>, Vec<(&'static str, String)>);
 
 /// Runs every check against `engine`; returns a description of each failure (empty = all pass).
 pub fn run(engine: &Engine) -> Vec<String> {
-    let checks: [(&str, Check); 7] = [
+    let checks: [(&str, Check); 8] = [
+        ("Intl formats dates, numbers and the rest", intl),
         ("scripts run and call into Rust", calls_into_rust),
         ("console levels are kept", console_levels),
         ("globals persist between scripts", globals_persist),
@@ -95,6 +96,44 @@ fn modern_syntax(e: &Engine) -> Result<(), String> {
             JSON.stringify(new Map([[1, 2]]).get(1)), typeof Proxy, typeof WeakRef);
     "#;
     expect_log(e, &[script], &["10 dflt! 2 3 true ab 22 2 function function"])
+}
+
+fn intl(e: &Engine) -> Result<(), String> {
+    let script = r#"
+        const d = new Date(Date.UTC(2026, 11, 8, 15, 4, 5));
+        const utc = (o) => new Intl.DateTimeFormat("en-US", Object.assign({ timeZone: "UTC" }, o)).format(d);
+        console.log([
+            utc({}), utc({ dateStyle: "medium" }), utc({ dateStyle: "full" }), utc({ timeStyle: "short" }),
+            utc({ year: "numeric", month: "long", day: "numeric" }), utc({ month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
+            utc({ hour: "2-digit", minute: "2-digit", hour12: false }), utc({ weekday: "short" }),
+        ].join(" | "));
+        console.log([
+            new Intl.NumberFormat("en-US").format(1234567.891), new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(2.5),
+            new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(-1234.5), new Intl.NumberFormat("en-US", { style: "percent" }).format(0.256),
+            new Intl.NumberFormat("en-US", { notation: "compact" }).format(1234), new Intl.NumberFormat("en-US", { notation: "compact" }).format(15300000),
+            new Intl.NumberFormat("en-US", { minimumFractionDigits: 2 }).format(3), (1234.5).toLocaleString(), new Intl.NumberFormat("en", { useGrouping: false }).format(12345),
+        ].join(" | "));
+        const rtf = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+        console.log([
+            new Intl.PluralRules("en").select(1), new Intl.PluralRules("en").select(2), new Intl.PluralRules("en", { type: "ordinal" }).select(22),
+            rtf.format(-1, "day"), rtf.format(3, "hour"), new Intl.RelativeTimeFormat("en").format(-2, "minutes"),
+            new Intl.ListFormat("en", { type: "conjunction" }).format(["a", "b", "c"]), new Intl.ListFormat("en", { type: "disjunction" }).format(["a", "b"]),
+            ["b", "a", "B", "á", "10", "9"].sort(new Intl.Collator("en", { numeric: true }).compare).join(""),
+            [...new Intl.Segmenter("en", { granularity: "word" }).segment("Hi, you!")].filter((s) => s.isWordLike).map((s) => s.segment).join("+"),
+            [...new Intl.Segmenter().segment("e\u0301👍🏽x")].length,
+            typeof Intl.DateTimeFormat().resolvedOptions().timeZone, new Intl.Locale("en-us").baseName, "a".localeCompare("b"),
+            Intl.DateTimeFormat.supportedLocalesOf(["en-US", "fr"]).length, d.toLocaleDateString("en-US", { timeZone: "UTC" }),
+        ].join(" | "));
+    "#;
+    expect_log(
+        e,
+        &[script],
+        &[
+            "12/8/2026 | Dec 8, 2026 | Tuesday, December 8, 2026 | 3:04 PM | December 8, 2026 | Dec 8, 3:04 PM | 15:04 | Tue",
+            "1,234,567.891 | 3 | -$1,234.50 | 26% | 1.2K | 15M | 3.00 | 1,234.5 | 12345",
+            "one | other | two | yesterday | in 3 hours | 2 minutes ago | a, b, and c | a or b | 910aábB | Hi+you | 3 | string | en-US | -1 | 2 | 12/8/2026",
+        ],
+    )
 }
 
 fn printing(e: &Engine) -> Result<(), String> {

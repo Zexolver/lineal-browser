@@ -396,7 +396,22 @@
       if (now) { if (wasConnected) lifecycle(node, "disconnectedCallback"); upgradeTree(node); lifecycle(node, "connectedCallback"); }
     }
     if (freshScripts && node.nodeType === 1) runFreshScripts(node);
+    if (node.nodeType === 1 && LOADS.test(node._name) || (node.nodeType === 1 && node._hasLoads)) announceLoads(node);
     return node;
+  };
+  // Stylesheets, preloads and images that scripts add to the page report `load`, because code
+  // (bundler runtimes, React) waits for exactly that before going on. Lineal applies stylesheets
+  // itself and doesn't draw images, so "loaded" is said once the element is in the page.
+  const LOADS = /^(link|img)$/;
+  const announceLoads = (root) => {
+    const found = LOADS.test(root._name) ? [root] : Array.from(root.querySelectorAll("link[href], img[src]"));
+    for (const el of found) {
+      if (el._announced || !connected(el)) continue;
+      const address = el.getAttribute(el._name === "link" ? "href" : "src");
+      if (!address) continue;
+      el._announced = true;
+      setTimeout(() => { if (connected(el)) el.dispatchEvent(new Event("load")); }, 0);
+    }
   };
   // Scripts made with createElement run when they join the document (parsed ones are Rust's job,
   // and ones that came from innerHTML never run).
@@ -667,6 +682,7 @@
       const old = watch ? host(OP.GET_ATTR, this[ID], name) : null;
       host(OP.SET_ATTR, this[ID], name, value);
       if (this[HANDLERS] && name.startsWith("on")) delete this[HANDLERS][name.slice(2)];
+      if ((name === "href" && this._name === "link") || (name === "src" && this._name === "img")) { this._announced = false; announceLoads(this); }
       if (watch) { record("attributes", this, { attributeName: name, oldValue: old }); attributeChanged(this, name, old, value); }
     }
     setAttributeNS(_, name, value) { this.setAttribute(String(name).replace(/^.*:/, ""), value); }
@@ -690,6 +706,8 @@
       if (live) for (const r of removed) lifecycle(r, "disconnectedCallback");
       host(OP.SET_INNER_HTML, this[ID], html === null ? "" : String(html));
       const added = Array.from(this.childNodes);
+      this._hasLoads = /<(link|img)\b/i.test(String(html));
+      if (this._hasLoads && connected(this)) announceLoads(this);
       record("childList", this, { removedNodes: removed, addedNodes: added });
       if (registry.size) for (const a of added) { upgradeTree(a); if (live) lifecycle(a, "connectedCallback"); }
     }
@@ -1944,6 +1962,86 @@
   navigator.sendBeacon = (url, data) => { fetch(url, { method: "POST", body: data === undefined ? null : data, credentials: "include", keepalive: true }).catch(() => {}); return true; };
   Object.defineProperty(Document.prototype, "cookie", { configurable: true, get() { return host(OP.COOKIE_GET); }, set(v) { host(OP.COOKIE_SET, String(v)); } });
 
+  // ---- smaller things pages reach for ---------------------------------------------------------
+  // Locks: one holder per name at a time, within this page (there are no other tabs to exclude).
+  const lockQueues = new Map();
+  navigator.locks = {
+    request(name, options, callback) {
+      if (typeof options === "function") { callback = options; options = {}; }
+      const lock = { name: String(name), mode: (options && options.mode) || "exclusive" };
+      const held = lockQueues.get(lock.name);
+      if (held && options && options.ifAvailable) return Promise.resolve().then(() => callback(null));
+      const run = (held || Promise.resolve()).then(() => callback(lock));
+      const tail = run.then(() => {}, () => {}).then(() => { if (lockQueues.get(lock.name) === tail) lockQueues.delete(lock.name); });
+      lockQueues.set(lock.name, tail);
+      return run;
+    },
+    query() { return Promise.resolve({ held: [], pending: [] }); },
+  };
+  navigator.storage = {
+    estimate() { return Promise.resolve({ usage: 0, quota: 1024 * 1024 * 1024 }); },
+    persist() { return Promise.resolve(false) ; },
+    persisted() { return Promise.resolve(false); },
+    getDirectory() { return Promise.reject(new DOMException("No file system access", "SecurityError")); },
+  };
+  // Channels reach the other channels of the same name in this page.
+  const channels = new Map();
+  class BroadcastChannel extends EventTarget {
+    constructor(name) { super(); this.name = String(name); this.onmessage = null; this.onmessageerror = null; this._open = true; (channels.get(this.name) || channels.set(this.name, new Set()).get(this.name)).add(this); }
+    postMessage(data) {
+      if (!this._open) throw new DOMException("The channel is closed", "InvalidStateError");
+      const copy = clone(data);
+      for (const other of channels.get(this.name) || []) {
+        if (other === this) continue;
+        setTimeout(() => { if (!other._open) return; const ev = new MessageEvent("message", { data: clone(copy), origin: global.origin }); if (typeof other.onmessage === "function") guarded(other.onmessage, other, [ev]); other.dispatchEvent(ev); }, 0);
+      }
+    }
+    close() { this._open = false; const set = channels.get(this.name); if (set) set.delete(this); }
+  }
+  class Notification extends EventTarget {
+    constructor() { super(); throw new TypeError("Notifications are not available"); }
+    static get permission() { return "denied"; }
+    static requestPermission(callback) { if (typeof callback === "function") callback("denied"); return Promise.resolve("denied"); }
+  }
+  // Images are not drawn, so one "loads" at once: code waiting for it can go on.
+  const Image = function Image(width, height) {
+    const img = document.createElement("img");
+    if (width !== undefined) img.setAttribute("width", width);
+    if (height !== undefined) img.setAttribute("height", height);
+    return img;
+  };
+  Image.prototype = exported.HTMLImageElement.prototype;
+  Object.defineProperty(exported.HTMLImageElement.prototype, "src", {
+    configurable: true, enumerable: true,
+    get() { const v = this.getAttribute("src"); if (v === null) return ""; const u = parseURL(v, host(OP.LOCATION)); return u ? u[0] : v; },
+    set(v) {
+      this.setAttribute("src", v);
+      // (In the page, `announceLoads` has said so already; this is for `new Image()` preloading.)
+      if (!connected(this) && !this._announced) { this._announced = true; setTimeout(() => this.dispatchEvent(new Event("load")), 0); }
+    },
+  });
+  const noMedia = { play() { return Promise.reject(new DOMException("Media cannot be played here", "NotSupportedError")); }, pause() {}, load() {}, canPlayType() { return ""; }, addTextTrack() { return {}; } };
+  for (const cls of [exported.HTMLAudioElement, exported.HTMLVideoElement]) define(cls.prototype, noMedia);
+  const Audio = function Audio(src) { const el = document.createElement("audio"); if (src !== undefined) el.setAttribute("src", src); return el; };
+  Audio.prototype = exported.HTMLAudioElement.prototype;
+  // Another document isn't available; parsing gives the parsed tree with a document's lookups.
+  class DOMParser {
+    parseFromString(text, type) {
+      const root = document.createElement("html");
+      root.innerHTML = String(text);
+      const find = (name) => root.querySelector(name);
+      return {
+        nodeType: 9, contentType: String(type || "text/html"), documentElement: root, head: find("head"), body: find("body") || root,
+        get title() { const t = find("title"); return t ? t.textContent : ""; },
+        querySelector: (sel) => root.querySelector(sel), querySelectorAll: (sel) => root.querySelectorAll(sel),
+        getElementById: (id) => root.querySelector("#" + CSS.escape(id)), getElementsByTagName: (name) => root.getElementsByTagName(name),
+        getElementsByClassName: (name) => root.getElementsByClassName(name),
+        createElement: (name) => document.createElement(name), createTextNode: (data) => document.createTextNode(data),
+      };
+    }
+  }
+  class XMLSerializer { serializeToString(node) { return node.nodeType === 1 ? node.outerHTML : node.nodeType === 9 ? node.documentElement.outerHTML : node.textContent; } }
+
   // The global object is the window.
   const windowProto = Object.create(EventTarget.prototype);
   handlerProps(windowProto, ["error"]);
@@ -1980,7 +2078,7 @@
     Node, CharacterData, Text, Comment, Element, HTMLElement, SVGElement, HTMLUnknownElement, DocumentFragment, Document, HTMLDocument: Document,
     NodeList, HTMLCollection, DOMTokenList, Attr, URL, URLSearchParams, TextEncoder, TextDecoder, MessageChannel, MessagePort,
     fetch, Headers, Request, Response, XMLHttpRequest, XMLHttpRequestUpload, FormData, Blob, File, FileReader, ReadableStream,
-    crypto, ShadowRoot, CSSStyleSheet,
+    crypto, ShadowRoot, CSSStyleSheet, BroadcastChannel, Notification, Image, Audio, DOMParser, XMLSerializer,
     Window: function Window() { throw new TypeError("Illegal constructor"); },
     NodeFilter: { SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
   }, exported));
@@ -2051,6 +2149,8 @@
         }
         if (list.length) wake();
       },
+      // For `--js`: what the page is still waiting on.
+      stats() { return { timers: timers.size, nextTimerIn: Math.min(...Array.from(timers.values(), (t) => t.at - host(OP.NOW))), fetches: fetching.size, observers: observers.size, nodes: nodes.size, customElements: registry.size }; },
       report,
     },
   });
