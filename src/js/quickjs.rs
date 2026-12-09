@@ -128,7 +128,17 @@ impl Runtime {
             if handled {
                 REJECTED.with_borrow_mut(|list| list.retain(|(p, _)| *p != id));
             } else {
-                let text = describe(Err::<(), _>(ctx.throw(reason)).catch(&ctx).unwrap_err());
+                // With where it was thrown: nothing else will say (no handler ever saw it).
+                let stack = reason
+                    .as_object()
+                    .and_then(|o| o.get::<_, Option<String>>("stack").ok().flatten())
+                    .map(|stack| {
+                        let frames: Vec<&str> =
+                            stack.lines().map(str::trim).filter(|l| l.starts_with("at ")).take(4).collect();
+                        frames.iter().map(|f| format!("\n    {f}")).collect::<String>()
+                    })
+                    .unwrap_or_default();
+                let text = describe(Err::<(), _>(ctx.throw(reason)).catch(&ctx).unwrap_err()) + &stack;
                 REJECTED.with_borrow_mut(|list| {
                     // An older entry at this address is a promise that has since been freed (its
                     // memory was reused): nothing can handle it any more, so it must not be
