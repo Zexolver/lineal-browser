@@ -1,0 +1,108 @@
+<!doctype html>
+<html><head><title>IndexedDB checks</title></head>
+<body>
+<script>
+"use strict";
+// Each check logs one line; the Rust side fails on any line starting with "FAIL".
+let count = 0;
+const eq = (name, got, want) => {
+  count++;
+  const g = JSON.stringify(got), w = JSON.stringify(want);
+  if (g !== w) console.log("FAIL " + name + ": got " + g + ", wanted " + w);
+};
+// Requests as promises, the way libraries use IndexedDB.
+const wait = (request) => new Promise((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+const done = (tx) => new Promise((resolve, reject) => { tx.oncomplete = () => resolve("complete"); tx.onabort = () => reject(tx.error || new Error("aborted")); });
+(async () => {
+  try {
+    const order = [];
+    const opening = indexedDB.open("app", 2);
+    opening.onupgradeneeded = (e) => {
+      order.push("upgrade " + e.oldVersion + "->" + e.newVersion);
+      const db = opening.result;
+      const people = db.createObjectStore("people", { keyPath: "id" });
+      people.createIndex("byCity", "city");
+      people.createIndex("byTag", "tags", { multiEntry: true });
+      people.createIndex("byEmail", "email", { unique: true });
+      db.createObjectStore("notes", { autoIncrement: true });
+      db.createObjectStore("plain");
+      people.add({ id: 1, name: "Ann", city: "Oslo", tags: ["a", "b"], email: "ann@x" });
+    };
+    const db = await wait(opening);
+    order.push("open v" + db.version);
+    eq("open with an upgrade", [order, Array.from(db.objectStoreNames), db.name], [["upgrade 0->2", "open v2"], ["notes", "people", "plain"], "app"]);
+
+    let tx = db.transaction(["people", "notes", "plain"], "readwrite");
+    const people = tx.objectStore("people");
+    people.put({ id: 2, name: "Bo", city: "Rome", tags: ["b"], email: "bo@x", born: new Date(5) });
+    people.put({ id: 3, name: "Cy", city: "Oslo", tags: [], email: "cy@x" });
+    const k1 = await wait(tx.objectStore("notes").add({ text: "first" }));
+    const k2 = await wait(tx.objectStore("notes").add({ text: "second" }));
+    tx.objectStore("plain").put("value", ["compound", 1]);
+    eq("a transaction completes", await done(tx), "complete");
+    eq("auto-increment keys", [k1, k2], [1, 2]);
+
+    tx = db.transaction("people");
+    const store = tx.objectStore("people");
+    const [bo, all, keys, inOslo, tagB, n, byEmail, range] = await Promise.all([
+      wait(store.get(2)), wait(store.getAll()), wait(store.getAllKeys()), wait(store.index("byCity").getAll("Oslo")),
+      wait(store.index("byTag").getAllKeys("b")), wait(store.count()), wait(store.index("byEmail").get("cy@x")), wait(store.getAll(IDBKeyRange.bound(2, 3))),
+    ]);
+    eq("reads", [bo.name, bo.born instanceof Date && bo.born.getTime(), all.map((p) => p.name), keys, inOslo.map((p) => p.id), tagB, n, byEmail.name, range.length],
+      ["Bo", 5, ["Ann", "Bo", "Cy"], [1, 2, 3], [1, 3], [1, 2], 3, "Cy", 2]);
+    await done(tx);
+
+    tx = db.transaction("people", "readwrite");
+    const walked = [];
+    await new Promise((resolve, reject) => {
+      const request = tx.objectStore("people").openCursor(null, "prev");
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) { resolve(); return; }
+        walked.push(cursor.key + ":" + cursor.value.name);
+        if (cursor.key === 2) cursor.update(Object.assign(cursor.value, { name: "Bob" }));
+        if (cursor.key === 3) cursor.delete();
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error);
+    });
+    await done(tx);
+    tx = db.transaction("people");
+    eq("a cursor walks, updates and deletes", [walked, (await wait(tx.objectStore("people").getAll())).map((p) => p.name)], [["3:Cy", "2:Bo", "1:Ann"], ["Ann", "Bob"]]);
+    await done(tx);
+
+    // An error aborts the transaction, and nothing it did stays.
+    tx = db.transaction("people", "readwrite");
+    tx.objectStore("people").put({ id: 9, name: "Ghost", email: "g@x" });
+    const clash = tx.objectStore("people").add({ id: 1, name: "Again" });
+    let failure = "";
+    await done(tx).catch((e) => { failure = e.name; });
+    eq("a failed add aborts", [failure, clash.error.name], ["ConstraintError", "ConstraintError"]);
+    tx = db.transaction("people");
+    eq("nothing of an aborted transaction stays", await wait(tx.objectStore("people").getAllKeys()), [1, 2]);
+    await done(tx);
+
+    let thrown = [];
+    try { db.transaction("people").objectStore("people").put({ id: 5 }); } catch (e) { thrown.push(e.name); }
+    try { db.transaction("nope"); } catch (e) { thrown.push(e.name); }
+    try { IDBKeyRange.bound(3, 1); } catch (e) { thrown.push(e.name); }
+    eq("what is refused", thrown, ["ReadOnlyError", "NotFoundError", "DataError"]);
+    eq("key order", [indexedDB.cmp(1, "a"), indexedDB.cmp([1, 2], [1]), indexedDB.cmp(new Date(1), 2), indexedDB.cmp("b", "b")], [-1, 1, 1, 0]);
+
+    // Opening again later finds it as it was; a lower version is refused.
+    db.close();
+    const again = await wait(indexedDB.open("app"));
+    tx = again.transaction("plain");
+    eq("opened again", [again.version, await wait(tx.objectStore("plain").get(["compound", 1]))], [2, "value"]);
+    let older = "";
+    await wait(indexedDB.open("app", 1)).catch((e) => { older = e.name; });
+    eq("an older version is refused", older, "VersionError");
+    eq("databases()", await indexedDB.databases(), [{ name: "app", version: 2 }]);
+    again.close();
+    await wait(indexedDB.deleteDatabase("app"));
+    eq("deleted", await indexedDB.databases(), []);
+  } catch (e) { count++; console.log("FAIL threw " + e.name + ": " + e.message + " " + e.stack); }
+  console.log("DONE " + count);
+})();
+</script>
+</body></html>

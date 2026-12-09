@@ -272,15 +272,16 @@ fn with_current_host<R>(f: impl FnOnce(&mut dyn Host) -> R) -> Option<R> {
 }
 
 /// The script every runtime starts with: `Intl` (engines here come without it), the host-call
-/// table, then `dom.js`.
+/// table, `dom.js`, then IndexedDB (`idb.js`).
 pub fn bootstrap() -> String {
     let table: Vec<String> = OP_TABLE.iter().map(|(name, n)| format!("{name}:{n}")).collect();
     let zone: String = local_time_zone().chars().filter(|c| c.is_ascii_alphanumeric() || "/_+-".contains(*c)).collect();
     format!(
-        "globalThis.__intlHost={{timeZone:\"{zone}\"}};\n{}\nglobalThis.__OPS={{{}}};\n{}",
+        "globalThis.__intlHost={{timeZone:\"{zone}\"}};\n{}\nglobalThis.__OPS={{{}}};\n{}\n{}",
         include_str!("intl.js"),
         table.join(","),
-        include_str!("dom.js")
+        include_str!("dom.js"),
+        include_str!("idb.js")
     )
 }
 

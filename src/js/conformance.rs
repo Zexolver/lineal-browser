@@ -152,11 +152,12 @@ pub fn run_pages(engine: &Engine) -> Vec<String> {
         Err(e) => return vec![format!("tokio: {e}")],
     };
     let base = url::Url::parse("https://lineal.test/dir/page.html?x=1").expect("static URL");
-    let pages: [(&str, &str, usize); 4] = [
+    let pages: [(&str, &str, usize); 5] = [
         ("dom", include_str!("tests/dom.html"), 100),
         ("scripts", include_str!("tests/scripts.html"), 3),
         ("workers", include_str!("tests/workers.html"), 10),
         ("history", include_str!("tests/history.html"), 9),
+        ("idb", include_str!("tests/idb.html"), 13),
     ];
     let mut failures = Vec::new();
     for (name, html, checks) in pages {

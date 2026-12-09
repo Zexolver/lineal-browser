@@ -3283,4 +3283,6 @@
       report,
     },
   });
+  // What idb.js (IndexedDB, evaluated next) builds on.
+  global.__idbLib = { clone, define, handlerProps };
 })(globalThis);
