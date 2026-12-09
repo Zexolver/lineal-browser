@@ -71,5 +71,7 @@ js-quickjs = ["dep:rquickjs"]
 opt-level = "s"
 lto = true
 codegen-units = 1
-panic = "abort"
-strip = true
+# Panics unwind so the browser can survive a bug in the page engine (and log it), and function
+# names stay in so the log says where it happened (line tables would make it 7x the size).
+panic = "unwind"
+strip = "debuginfo"

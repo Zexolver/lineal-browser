@@ -262,6 +262,23 @@ fn runtime_for_update() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()
 }
 
+/// Where the reports of bugs Lineal survived go: `crash.log` in the data folder.
+pub fn crash_log_path() -> Option<std::path::PathBuf> {
+    profile::data_root().map(|d| d.join("crash.log"))
+}
+
+/// Adds a report to [`crash_log_path`] (with the version, to tell reports apart).
+pub(crate) fn crash_log(report: &str) {
+    let Some(path) = crash_log_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(file, "--- lineal {} at {when} (unix time)\n{report}\n", env!("CARGO_PKG_VERSION"));
+    }
+}
+
 /// Help for debugging pages in the browser: `--js` and `--log`.
 struct Debugging {
     js: Option<String>,
@@ -305,6 +322,8 @@ async fn run(
     }));
     let mut terminal = ratatui::init();
     crossterm::execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    // (After ratatui's hook: panics the browser survives must not print over the screen.)
+    js::install_panic_filter();
 
     let mut app = app::App::new(client, tx, search, js);
     app.startup_js = debugging.js;

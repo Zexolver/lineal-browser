@@ -206,6 +206,7 @@ impl Engine {
             rows,
             script,
             script_focus: None,
+            bugs: 0,
         };
         if let Some(fragment) = url.fragment() {
             page.doc.scroll_to_fragment(fragment);
@@ -559,6 +560,8 @@ pub struct Page {
     script: Option<Scripting>,
     /// The element scripts were last told has the focus.
     script_focus: Option<blitz_dom::NodeId>,
+    /// Engine bugs survived (see [`Page::take_bugs`]).
+    bugs: usize,
 }
 
 impl Page {
@@ -810,18 +813,37 @@ impl Page {
 
     fn send(&mut self, event: UiEvent) {
         self.layout_for_pointer();
-        let Some(script) = &mut self.script else {
-            let mut driver = blitz_dom::EventDriver::new(&mut self.doc, blitz_dom::NoopEventHandler);
+        // A bug in the engine's handling of one event (Blitz has panicked finding what is under
+        // the pointer) costs that event, not the browser.
+        let handled = crate::js::contain_traced(|| {
+            let Some(script) = &mut self.script else {
+                let mut driver = blitz_dom::EventDriver::new(&mut self.doc, blitz_dom::NoopEventHandler);
+                driver.handle_ui_event(event);
+                return;
+            };
+            // Scripts hear of each event first and may cancel what it would normally do.
+            let mut driver = blitz_dom::EventDriver::new(&mut self.doc, ScriptEvents { script });
             driver.handle_ui_event(event);
+            if let Some(script) = &mut self.script {
+                script.after_default(&mut self.doc);
+            }
+        });
+        if let Err(report) = handled {
+            self.engine_bug(report);
             return;
-        };
-        // Scripts hear of each event first and may cancel what it would normally do.
-        let mut driver = blitz_dom::EventDriver::new(&mut self.doc, ScriptEvents { script });
-        driver.handle_ui_event(event);
-        if let Some(script) = &mut self.script {
-            script.after_default(&mut self.doc);
         }
         self.tell_scripts_of_focus();
+    }
+
+    /// Keeps the report of a bug the page survived, for the log and the status line.
+    fn engine_bug(&mut self, report: String) {
+        crate::crash_log(&format!("{}\n{report}", self.doc.base_url()));
+        self.bugs += 1;
+    }
+
+    /// How many engine bugs this page has survived since last asked.
+    pub fn take_bugs(&mut self) -> usize {
+        std::mem::take(&mut self.bugs)
     }
 
     /// Scripts hear `focus` and `blur` however the focus moved: by Tab, by a click, or because
@@ -871,7 +893,13 @@ impl Page {
         self.layout_for_pointer();
         let x = ((col as f64 + 0.5) * CELL_W) as f32;
         let y = self.row_y(row) as f32;
-        let mut id = self.doc.element_from_point(x, y);
+        let mut id = match crate::js::contain_traced(|| self.doc.element_from_point(x, y)) {
+            Ok(id) => id,
+            Err(report) => {
+                self.engine_bug(report);
+                return None;
+            }
+        };
         while let Some(node_id) = id {
             let node = self.doc.get_node(node_id)?;
             if tag(node) == Some("a")

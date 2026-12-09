@@ -516,6 +516,8 @@ thread_local! {
     // The host of the script running right now; see `with_host`.
     static HOST: Cell<Option<*mut (dyn Host + 'static)>> = const { Cell::new(None) };
     static IN_ENGINE: Cell<bool> = const { Cell::new(false) };
+    /// Whether a contained panic's report carries a backtrace (see [`contain_traced`]).
+    static BACKTRACES: Cell<bool> = const { Cell::new(false) };
     // Memory that scripts may see as an ArrayBuffer: id -> (address, length). See
     // `set_external_buffer`.
     static EXTERNAL: RefCell<std::collections::HashMap<u64, (usize, usize)>> = RefCell::new(std::collections::HashMap::new());
@@ -732,7 +734,12 @@ pub fn install_panic_filter() {
                 .or_else(|| info.payload().downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "panic".into());
             let place = info.location().map(|l| format!(" ({}:{})", l.file(), l.line())).unwrap_or_default();
-            LAST_PANIC.set(Some(format!("{message}{place}")));
+            let trace = if BACKTRACES.get() {
+                format!("\n{}", std::backtrace::Backtrace::force_capture())
+            } else {
+                String::new()
+            };
+            LAST_PANIC.set(Some(format!("{message}{place}{trace}")));
         } else {
             previous(info);
         }
@@ -746,6 +753,26 @@ pub fn contain<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     IN_ENGINE.set(was);
     result.map_err(|_| LAST_PANIC.take().unwrap_or_else(|| "panic".into()))
+}
+
+/// [`contain`], with a backtrace in the report: for bugs to be found from a user's log.
+pub fn contain_traced<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    let was = BACKTRACES.replace(true);
+    let result = contain(f);
+    BACKTRACES.set(was);
+    result
+}
+
+#[cfg(test)]
+mod contain_tests {
+    #[test]
+    fn a_contained_panic_is_reported_with_where_it_happened() {
+        super::install_panic_filter();
+        let report = super::contain_traced(|| -> u8 { panic!("deliberate") }).unwrap_err();
+        assert!(report.starts_with("deliberate ("), "{report}");
+        assert!(report.contains("contain_tests"), "the backtrace names the function: {report}");
+        assert_eq!(super::contain(|| 7), Ok(7));
+    }
 }
 
 #[cfg(test)]

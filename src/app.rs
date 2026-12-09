@@ -648,6 +648,10 @@ impl App {
         self.handle_event(ev);
         // The page's scripts may have reacted: a new title, or somewhere else to go.
         self.after_scripts();
+        if self.page.as_mut().is_some_and(|p| p.take_bugs() > 0) {
+            let at = crate::crash_log_path().map(|p| p.display().to_string()).unwrap_or_else(|| "the log".into());
+            self.message(format!("Lineal survived a bug in its page engine; the details are in {at}"));
+        }
     }
 
     fn handle_event(&mut self, ev: Event) {
