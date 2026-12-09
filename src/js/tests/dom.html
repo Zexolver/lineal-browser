@@ -53,6 +53,20 @@ section("tree", () => {
     ["ab<mark>cd</mark>ef", "cd", -1, 1, true, false, true]);
   part.setStart(ranged.lastChild, 1);
   eq("a start after the end collapses the range there", [part.collapsed, part.endContainer.data, part.endOffset], [true, "ef", 1]);
+  // The selection.
+  const sel = getSelection(), para = document.createElement("p"); para.innerHTML = "one <b>two</b> three"; document.body.appendChild(para);
+  sel.collapse(para.firstChild, 2);
+  const caret = [sel.type, sel.isCollapsed, sel.anchorNode.data, sel.anchorOffset, sel.rangeCount, document.getSelection() === sel];
+  sel.extend(para.lastChild, 3);
+  const extended = [sel.type, sel.toString(), sel.direction, sel.containsNode(para.querySelector("b")), sel.containsNode(para.firstChild, true)];
+  sel.setBaseAndExtent(para.lastChild, 2, para.firstChild, 1);
+  const backward = [sel.direction, sel.anchorNode === para.lastChild, sel.focusOffset, sel.getRangeAt(0).startOffset, sel.toString()];
+  sel.collapse(para.firstChild, 0); sel.modify("extend", "forward", "word");
+  const word = sel.toString();
+  sel.selectAllChildren(para);
+  eq("selection", [caret, extended, backward, word, sel.toString()], [["Caret", true, "one ", 2, 1, true], ["Range", "e two th", "forward", true, true], ["backward", true, 1, 1, "ne two t"], "one", "one two three"]);
+  sel.removeAllRanges(); para.remove();
+  eq("no selection", [sel.rangeCount, sel.type, sel.anchorNode], [0, "None", null]);
   // Walking a tree, with and without a filter.
   const tree = document.createElement("div"); tree.innerHTML = '<p id="w1">a<b id="w2">b</b></p><!--c--><i id="w3">c</i>tail';
   const walk = (what, filter) => { const w = document.createTreeWalker(tree, what, filter), out = []; for (let n = w.nextNode(); n; n = w.nextNode()) out.push(n.id || n.data); return out; };

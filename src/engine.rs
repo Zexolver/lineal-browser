@@ -529,6 +529,16 @@ impl Page {
     pub fn wants_keys(&self) -> bool {
         let Some(id) = self.doc.get_focussed_node_id() else { return false };
         let Some(node) = self.doc.get_node(id) else { return false };
+        // In an element the page edits itself (contenteditable), its scripts take the keys.
+        let mut up = Some(node);
+        while let Some(n) = up {
+            match n.attr(blitz_dom::local_name!("contenteditable")).map(str::to_ascii_lowercase).as_deref() {
+                Some("false") => break,
+                Some("" | "true" | "plaintext-only") => return true,
+                _ => {}
+            }
+            up = n.parent.and_then(|p| self.doc.get_node(p));
+        }
         tag(node) == Some("textarea")
             || (tag(node) == Some("input")
                 && !matches!(
@@ -1361,13 +1371,17 @@ mod script_input_tests {
         </script>"#;
 
     fn page(tx: UnboundedSender<Msg>) -> Page {
+        page_of(tx, PAGE)
+    }
+
+    fn page_of(tx: UnboundedSender<Msg>, html: &str) -> Page {
         let jar = crate::profile::Profile::ephemeral().cookie_jar("default").unwrap();
         let cache = Arc::new(crate::cache::HttpCache::disabled());
         let blocker = Arc::new(crate::blocker::Blocker::disabled());
         let http = crate::net::client(jar, cache, blocker).unwrap();
         let engine = Engine::new(http, tx).with_js(crate::js::builtin(), true);
         crate::js::take_console();
-        engine.page(PAGE, &Url::parse("https://lineal.test/start").unwrap(), 60, 20)
+        engine.page(html, &Url::parse("https://lineal.test/start").unwrap(), 60, 20)
     }
 
     fn said() -> Vec<String> {
@@ -1411,6 +1425,39 @@ mod script_input_tests {
         // Leaving the field reports the change.
         page.focus_next(true);
         assert_eq!(said(), ["change ab"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn typing_into_an_element_the_page_edits_itself() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let html = r#"<!doctype html><body style="margin:0">
+            <div id="ed" contenteditable style="height:48px">start</div>
+            <script>
+            const ed = document.getElementById("ed"), kinds = [];
+            ed.addEventListener("beforeinput", (e) => kinds.push(e.inputType + (e.data ? ":" + e.data : "")));
+            ed.addEventListener("focus", () => console.log("focus " + (document.activeElement === ed) + " " + ed.isContentEditable));
+            window.report = () => console.log(kinds.join(",") + " | " + ed.innerHTML + " | " + getSelection().focusOffset);
+            </script>"#;
+        let mut page = page_of(tx, html);
+        page.paint();
+        page.click(1, 0);
+        assert_eq!(said(), ["focus true true"]);
+        assert!(page.wants_keys(), "the keys go to the page while an editable element has the focus");
+        for c in ["h", "i"] {
+            page.key(Key::Character(c.into()), Some(c), Modifiers::empty());
+        }
+        page.key(Key::Backspace, None, Modifiers::empty());
+        page.key(Key::Enter, None, Modifiers::empty());
+        page.key(Key::Character("x".into()), Some("x"), Modifiers::empty());
+        page.key(Key::ArrowLeft, None, Modifiers::empty());
+        page.key(Key::Character("y".into()), Some("y"), Modifiers::empty());
+        page.run_script("report()");
+        assert_eq!(
+            said(),
+            [
+                "insertText:h,insertText:i,deleteContentBackward,insertParagraph,insertText:x,insertText:y | starth<br>yx | 1"
+            ]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

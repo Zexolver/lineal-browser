@@ -148,7 +148,12 @@
     }
   }
   class InputEvent extends UIEvent {
-    constructor(type, init) { super(type, init); this.data = (init && init.data) || null; this.inputType = (init && init.inputType) || ""; }
+    constructor(type, init) {
+      super(type, init); init = init || {};
+      this.data = init.data === undefined ? null : init.data; this.inputType = init.inputType || ""; this.isComposing = !!init.isComposing;
+      this.dataTransfer = init.dataTransfer || null; this._ranges = init.targetRanges || [];
+    }
+    getTargetRanges() { return this._ranges.slice(); }
   }
   class FocusEvent extends UIEvent {
     constructor(type, init) { super(type, init); this.relatedTarget = (init && init.relatedTarget) || null; }
@@ -868,7 +873,7 @@
     get offsetParent() { return this.parentElement; }
     get tabIndex() { const v = this.getAttribute("tabindex"); return v === null ? (/^(a|button|input|select|textarea)$/.test(this._name) ? 0 : -1) : Number(v) || 0; }
     set tabIndex(v) { this.setAttribute("tabindex", v); }
-    get isContentEditable() { return false; }
+    get isContentEditable() { return editingHost(this) !== null; }
     get contentEditable() { return this.getAttribute("contenteditable") || "inherit"; }
     set contentEditable(v) { this.setAttribute("contenteditable", v); }
     // A click made by a script does what a click by hand does to the control it lands on,
@@ -892,7 +897,11 @@
       else if (isSubmitter(control)) control.form.requestSubmit(control);
       else if (control.type === "reset") control.form.reset();
     }
-    focus() { moveFocus(this, true); }
+    focus() {
+      moveFocus(this, true);
+      // An editing host that gets the focus gets the caret too (at its start), unless it has it.
+      if (editingHost(this) === this && !(theSelection._range && this.contains(theSelection._range.startContainer))) theSelection.collapse(this, 0);
+    }
     blur() { if (document.activeElement === this) moveFocus(null, true); }
   }
   reflect(HTMLElement.prototype, ["title", "lang", "dir", "role", ["accessKey", "accesskey"]]);
@@ -1696,6 +1705,192 @@
   const isSubmitter = (el) => (el._name === "button" && el.type === "submit") || (el._name === "input" && /^(submit|image)$/.test(el.type));
   // Asks the page's scripts whether a form may be submitted. Returns false if they said no.
   const maySubmit = (form, submitter) => form.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }));
+  // ---- editing: contenteditable, the selection, and what keys do there --------------------------
+  // The editing host of a node: the outermost element of the editable run it is in (null if the
+  // node isn't editable).
+  const editingHost = (node) => {
+    let host = null;
+    for (let n = node && node.nodeType === 1 ? node : node && node.parentNode; n && n.nodeType === 1; n = n.parentNode) {
+      const v = n.getAttribute("contenteditable");
+      if (v === null) { if (host) continue; else continue; }
+      const l = v.toLowerCase();
+      if (l === "false") break;
+      if (l === "" || l === "true" || l === "plaintext-only") host = n;
+    }
+    return host;
+  };
+  class StaticRange {
+    constructor(init) { this.startContainer = init.startContainer; this.startOffset = init.startOffset; this.endContainer = init.endContainer; this.endOffset = init.endOffset; }
+    get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
+  }
+  let selectionChangeQueued = false;
+  const selectionChanged = () => {
+    if (selectionChangeQueued) return;
+    selectionChangeQueued = true;
+    setTimeout(() => { selectionChangeQueued = false; if (document) document.dispatchEvent(new Event("selectionchange")); }, 0);
+  };
+  // The page's one selection: a range, and which end the user is moving.
+  class Selection {
+    constructor() { this._range = null; this._backward = false; }
+    get rangeCount() { return this._range ? 1 : 0; }
+    get anchorNode() { return this._range ? (this._backward ? this._range.endContainer : this._range.startContainer) : null; }
+    get anchorOffset() { return this._range ? (this._backward ? this._range.endOffset : this._range.startOffset) : 0; }
+    get focusNode() { return this._range ? (this._backward ? this._range.startContainer : this._range.endContainer) : null; }
+    get focusOffset() { return this._range ? (this._backward ? this._range.startOffset : this._range.endOffset) : 0; }
+    get baseNode() { return this.anchorNode; } get baseOffset() { return this.anchorOffset; } get extentNode() { return this.focusNode; } get extentOffset() { return this.focusOffset; }
+    get isCollapsed() { return !this._range || this._range.collapsed; }
+    get type() { return !this._range ? "None" : this._range.collapsed ? "Caret" : "Range"; }
+    get direction() { return !this._range || this._range.collapsed ? "none" : this._backward ? "backward" : "forward"; }
+    getRangeAt(i) { if (i !== 0 || !this._range) throw new DOMException("There is no range " + i, "IndexSizeError"); return this._range; }
+    addRange(range) { if (!this._range) { this._range = range; this._backward = false; selectionChanged(); } }
+    removeRange(range) { if (range === this._range) this.removeAllRanges(); }
+    removeAllRanges() { if (this._range) { this._range = null; selectionChanged(); } }
+    empty() { this.removeAllRanges(); }
+    collapse(node, offset) {
+      if (node === null || node === undefined) { this.removeAllRanges(); return; }
+      const r = new Range(); r.setStart(node, offset >>> 0); r.collapse(true);
+      this._range = r; this._backward = false; selectionChanged();
+    }
+    setPosition(node, offset) { this.collapse(node, offset); }
+    collapseToStart() { if (!this._range) throw new DOMException("There is no selection", "InvalidStateError"); this.collapse(this._range.startContainer, this._range.startOffset); }
+    collapseToEnd() { if (!this._range) throw new DOMException("There is no selection", "InvalidStateError"); this.collapse(this._range.endContainer, this._range.endOffset); }
+    setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+      const r = new Range();
+      if (comparePoints(anchorNode, anchorOffset >>> 0, focusNode, focusOffset >>> 0) <= 0) { r.setStart(anchorNode, anchorOffset >>> 0); r.setEnd(focusNode, focusOffset >>> 0); this._backward = false; }
+      else { r.setStart(focusNode, focusOffset >>> 0); r.setEnd(anchorNode, anchorOffset >>> 0); this._backward = true; }
+      this._range = r; selectionChanged();
+    }
+    extend(node, offset) { if (!this._range) throw new DOMException("There is no selection", "InvalidStateError"); this.setBaseAndExtent(this.anchorNode, this.anchorOffset, node, offset); }
+    selectAllChildren(node) { const r = new Range(); r.selectNodeContents(node); this._range = r; this._backward = false; selectionChanged(); }
+    containsNode(node, partly) {
+      if (!this._range) return false;
+      if (partly) return this._range.intersectsNode(node);
+      const parent = node.parentNode;
+      if (!parent) return false;
+      const i = indexOf(node);
+      return comparePoints(parent, i, this._range.startContainer, this._range.startOffset) >= 0 && comparePoints(parent, i + 1, this._range.endContainer, this._range.endOffset) <= 0;
+    }
+    deleteFromDocument() { if (this._range) { this._range.deleteContents(); selectionChanged(); } }
+    toString() { return this._range ? this._range.toString() : ""; }
+    getComposedRanges() { return this._range ? [new StaticRange(this._range)] : []; }
+    // Moving or extending by a character, a word, or to the ends of the editing host (lines are
+    // not known here: "line" goes to the ends too).
+    modify(alter, direction, granularity) {
+      if (!this._range) return;
+      const node = this.focusNode, host = editingHost(node) || document.body;
+      const forward = direction === "forward" || direction === "right";
+      const to = granularity === "character" ? stepCaret(host, [node, this.focusOffset], forward, false)
+        : granularity === "word" ? stepCaret(host, [node, this.focusOffset], forward, true)
+        : forward ? endOf(host) : startOf(host);
+      if (!to) return;
+      if (alter === "extend") this.extend(to[0], to[1]); else this.collapse(to[0], to[1]);
+    }
+  }
+  const theSelection = new Selection();
+  // Caret positions over the text of an editing host.
+  const textNodesOf = (host) => { const out = [], w = document.createTreeWalker(host, NodeFilter.SHOW_TEXT); for (let n = w.nextNode(); n; n = w.nextNode()) out.push(n); return out; };
+  const startOf = (host) => { const texts = textNodesOf(host); return texts.length ? [texts[0], 0] : [host, 0]; };
+  const endOf = (host) => { const texts = textNodesOf(host); const last = texts[texts.length - 1]; return last ? [last, last.data.length] : [host, host.childNodes.length]; };
+  // A point as a position in a text node, where one is near.
+  const asText = (host, [node, offset]) => {
+    if (node.nodeType === 3) return [node, offset];
+    const texts = textNodesOf(host);
+    const after = texts.find((t) => comparePoints(t, 0, node, offset) >= 0);
+    if (after) return [after, 0];
+    const last = texts[texts.length - 1];
+    return last ? [last, last.data.length] : [node, offset];
+  };
+  const stepCaret = (host, point, forward, word) => {
+    let [node, offset] = asText(host, point);
+    if (node.nodeType !== 3) return null;
+    const texts = textNodesOf(host);
+    let i = texts.indexOf(node);
+    const charAt = (n, o) => n.data.charAt(o);
+    const one = () => {
+      if (forward) {
+        if (offset < node.data.length) { offset += /[\ud800-\udbff]/.test(charAt(node, offset)) ? 2 : 1; return true; }
+        if (i + 1 < texts.length) { node = texts[++i]; offset = Math.min(1, node.data.length); return true; }
+      } else {
+        if (offset > 0) { offset -= offset > 1 && /[\udc00-\udfff]/.test(charAt(node, offset - 1)) ? 2 : 1; return true; }
+        if (i > 0) { node = texts[--i]; offset = Math.max(0, node.data.length - 1); return true; }
+      }
+      return false;
+    };
+    if (!word) return one() ? [node, offset] : null;
+    // A word: past any spaces, then past the letters.
+    const space = () => /\s/.test(forward ? charAt(node, offset) : charAt(node, offset - 1));
+    while (space() && one());
+    while (!space() && one()) if (forward ? offset >= node.data.length && i === texts.length - 1 : offset === 0 && i === 0) break;
+    return [node, offset];
+  };
+  // What typing does where nobody handled `beforeinput`: change the text at the selection.
+  const editDefault = (host, inputType, data) => {
+    const sel = theSelection;
+    let r = sel._range;
+    if (!r || !host.contains(r.startContainer)) { const [n, o] = endOf(host); sel.collapse(n, o); r = sel._range; }
+    if (inputType.startsWith("insert")) {
+      if (!r.collapsed) r.deleteContents();
+      const plain = (host.getAttribute("contenteditable") || "").toLowerCase() === "plaintext-only";
+      const [node, offset] = [r.startContainer, r.startOffset];
+      if (inputType === "insertText" || plain) {
+        const text = inputType === "insertText" ? data : "\n";
+        if (node.nodeType === 3) { node.data = node.data.slice(0, offset) + text + node.data.slice(offset); sel.collapse(node, offset + text.length); }
+        else { const t = document.createTextNode(text); node.insertBefore(t, node.childNodes[offset] || null); sel.collapse(t, text.length); }
+      } else {
+        // A new line: a line break where the caret is (and a second at the very end, so the
+        // new empty line shows).
+        const br = document.createElement("br");
+        if (node.nodeType === 3) { const rest = node.splitText(offset); rest.parentNode.insertBefore(br, rest); sel.collapse(rest, 0); }
+        else { node.insertBefore(br, node.childNodes[offset] || null); sel.collapse(node, offset + 1); }
+        if (!br.nextSibling) br.parentNode.appendChild(document.createElement("br"));
+      }
+      return;
+    }
+    if (!r.collapsed) { r.deleteContents(); sel.collapse(r.startContainer, r.startOffset); return; }
+    const forward = inputType === "deleteContentForward" || inputType === "deleteWordForward";
+    const [node, offset] = asText(host, [r.startContainer, r.startOffset]);
+    // A line break (or other element) right next to the caret goes first.
+    const beside = node.nodeType === 3 ? (forward ? (offset === node.data.length ? node.nextSibling : null) : (offset === 0 ? node.previousSibling : null)) : null;
+    if (beside && beside.nodeType === 1) { beside.remove(); return; }
+    const to = stepCaret(host, [node, offset], forward, inputType.includes("Word"));
+    if (!to) return;
+    const cut = new Range();
+    if (forward) { cut.setStart(node, offset); cut.setEnd(to[0], to[1]); } else { cut.setStart(to[0], to[1]); cut.setEnd(node, offset); }
+    cut.deleteContents();
+    sel.collapse(cut.startContainer, cut.startOffset);
+  };
+  // A key pressed in an editing host. Returns false: Rust must do nothing more with it.
+  const editKey = (host, init) => {
+    const key = init.key || "", sel = theSelection;
+    if (!sel._range || !host.contains(sel._range.startContainer)) { const [n, o] = endOf(host); sel.collapse(n, o); }
+    if ((init.ctrlKey || init.metaKey) && key.toLowerCase() === "a") { sel.selectAllChildren(host); return false; }
+    if (init.ctrlKey || init.metaKey || init.altKey) return true;
+    const moves = { ArrowLeft: ["backward", "character"], ArrowRight: ["forward", "character"], ArrowUp: ["backward", "line"], ArrowDown: ["forward", "line"], Home: ["backward", "line"], End: ["forward", "line"] };
+    if (moves[key]) { sel.modify(init.shiftKey ? "extend" : "move", moves[key][0], moves[key][1]); return false; }
+    const types = { Enter: init.shiftKey ? "insertLineBreak" : "insertParagraph", Backspace: "deleteContentBackward", Delete: "deleteContentForward" };
+    const inputType = types[key] || (key.length > 0 && !/^[A-Z][a-zA-Z0-9]+$/.test(key) ? "insertText" : null);
+    if (!inputType) return true;
+    const data = inputType === "insertText" ? key : null;
+    const ranges = sel._range ? [new StaticRange(sel._range)] : [];
+    const before = new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType, data, targetRanges: ranges });
+    before.isTrusted = true;
+    if (!host.dispatchEvent(before)) return false;
+    editDefault(host, inputType, data);
+    const after = new InputEvent("input", { bubbles: true, composed: true, inputType, data });
+    after.isTrusted = true;
+    host.dispatchEvent(after);
+    return false;
+  };
+  // A press in an editing host focuses it and puts the caret in what was pressed (at its end:
+  // where in the text is not known here).
+  const pressEditable = (target) => {
+    const host = editingHost(target);
+    if (!host) return;
+    if (internal.active !== host) moveFocus(host, true);
+    if (theSelection._range && host.contains(theSelection._range.startContainer) && target.contains(theSelection._range.startContainer)) return;
+    const [n, o] = endOf(target.nodeType === 1 ? target : host);
+    theSelection.collapse(n, o);
+  };
   const userEvent = (target, type, init) => {
     const Cls = /^(click|dblclick|mouse|contextmenu)/.test(type) ? MouseEvent : /^pointer/.test(type) ? PointerEvent : /^key/.test(type) ? KeyboardEvent : type === "input" ? InputEvent : Event;
     const event = new Cls(type, Object.assign({ bubbles: !/^(mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type), cancelable: type !== "input", composed: true, view: global }, init));
@@ -1703,6 +1898,10 @@
     if (type === "click") event.detail = 1;
     if (type === "input") event.inputType = "insertText";
     let go = target.dispatchEvent(event);
+    // In something the page edits, a press puts the focus and caret there, and a click does no
+    // more than that (Blitz would otherwise take the focus away again).
+    if (go && type === "mousedown") pressEditable(target);
+    if (go && type === "click" && editingHost(target)) return false;
     if (!go || target.nodeType !== 1) return go;
     if (type === "click") {
       const control = target.closest("button, input, select, label");
@@ -1712,6 +1911,8 @@
         else if (el && el._name === "input" && /^(checkbox|radio)$/.test(el.type)) toggled.push([el, el.checked]);
         else if (el && el._name === "select") toggled.push([el, el.value]);
       }
+    } else if (type === "keydown" && editingHost(internal.active)) {
+      go = editKey(editingHost(internal.active), init);
     } else if (type === "keydown" && init.key === "Enter" && target._name === "input" && target.form && !/^(checkbox|radio|submit|button|reset|file|image)$/.test(target.type)) {
       // Enter in a text field submits its form.
       go = maySubmit(target.form, null);
@@ -1857,10 +2058,7 @@
     },
     has() { return true; },
   });
-  const selection = {
-    rangeCount: 0, isCollapsed: true, anchorNode: null, focusNode: null, type: "None",
-    getRangeAt() { return document.createRange(); }, removeAllRanges() {}, addRange() {}, collapse() {}, toString() { return ""; }, empty() {}, selectAllChildren() {},
-  };
+  const selection = theSelection;
   // `localStorage` (kept by Rust per site and container, read once into a Map here) and
   // `sessionStorage` (this page's alone).
   const makeStorage = (kept) => {
@@ -3490,7 +3688,7 @@
       scrollTo() {}, scroll() {}, scrollBy() {}, focus() {}, blur() {}, close() {}, stop() {}, print() {},
       alert(m) { host(OP.CONSOLE, "info", "alert: " + m); }, confirm() { return false; }, prompt() { return null; },
       open() { return null; }, postMessage(data) { setTimeout(() => global.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: global.origin, source: global })), 0); },
-      UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, WebSocket, CloseEvent,
+      UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, WebSocket, CloseEvent, Selection, StaticRange,
       AudioContext, OfflineAudioContext, BaseAudioContext, AudioNode, AudioParam, AudioBuffer, webkitAudioContext: AudioContext,
       PopStateEvent, HashChangeEvent, TransitionEvent, AnimationEvent, Animation, KeyframeEffect, AnimationPlaybackEvent, MutationObserver, Worker,
       IntersectionObserver, ResizeObserver,
