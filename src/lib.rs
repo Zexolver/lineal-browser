@@ -50,7 +50,8 @@ Options:
       --private      keep nothing on disk (no profile)
       --no-blocking  don't block ads and trackers
       --console      with --dump: also print everything the page's scripts log
-      --js CODE      with --dump: run CODE in the page once it has loaded (for debugging pages)
+      --js CODE      run CODE in the page (for debugging pages): with --dump once it has
+                     loaded, in the browser as soon as the first page is built
       --update-filters  download the ad-blocking filter lists now, then exit
   -h, --help         show this help
   -V, --version      show the version
@@ -232,7 +233,7 @@ pub fn run_cli(engine: Option<js::Engine>) -> ExitCode {
     };
     let result = match args.output {
         Output::Browser => {
-            runtime.block_on(run(req, search, profile, &container, args.blocking, engine)).map_err(|e| e.to_string())
+            runtime.block_on(run(req, search, profile, &container, args.blocking, engine, args.js.clone())).map_err(|e| e.to_string())
         }
         _ => runtime.block_on(dump(req, &search, &args, profile, &container, engine)),
     };
@@ -256,6 +257,7 @@ async fn run(
     container: &str,
     blocking: bool,
     js: Option<js::Engine>,
+    startup_js: Option<String>,
 ) -> io::Result<()> {
     let jar = profile.cookie_jar(container).map_err(io::Error::other)?;
     let cache = profile.http_cache(container).map_err(io::Error::other)?;
@@ -277,6 +279,7 @@ async fn run(
     crossterm::execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
 
     let mut app = app::App::new(client, tx, search, js);
+    app.startup_js = startup_js;
     let size = terminal.size()?;
     app.set_viewport(0, 2, size.width as usize, size.height.saturating_sub(2) as usize);
     app.navigate(start);

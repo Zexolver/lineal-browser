@@ -122,6 +122,8 @@ pub struct App {
     grid: Option<Grid>,
     dirty: bool,
     search: String,
+    /// `--js`: run in the first page built, as soon as it is.
+    pub startup_js: Option<String>,
 }
 
 impl App {
@@ -156,6 +158,7 @@ impl App {
             grid: None,
             dirty: true,
             search,
+            startup_js: None,
         }
     }
 
@@ -472,6 +475,9 @@ impl App {
         let html = if doc.is_html() { doc.text.clone() } else { pages::plain_text(&doc.text) };
         let (_, _, cols, rows) = self.viewport;
         let mut page = self.engine.page(&html, &doc.url, cols, rows);
+        if let Some(code) = self.startup_js.take() {
+            page.run_script(&code);
+        }
         if let Some(y) = scroll {
             page.scroll_to(y);
         }
