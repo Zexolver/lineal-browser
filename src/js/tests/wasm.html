@@ -1,0 +1,74 @@
+<!doctype html>
+<html><head><title>WebAssembly checks</title></head>
+<body>
+<script>
+"use strict";
+// Each check logs one line; the Rust side fails on any line starting with "FAIL".
+let count = 0;
+const eq = (name, got, want) => {
+  count++;
+  const show = (v) => (typeof v === "object" && v !== null ? JSON.stringify(v, (k, x) => (typeof x === "bigint" ? x + "n" : x)) : typeof v === "bigint" ? v + "n" : String(v));
+  if (show(got) !== show(want)) console.log("FAIL " + name + ": got " + show(got) + ", wanted " + show(want));
+};
+// A module put together by hand. What it holds, in the text format:
+//   (import "env" "log" (func (param i32) (result i32)))   (import "env" "again" (func (result i32)))
+//   (import "env" "seen" (func (param externref)))
+//   (func (export "add") (param i32 i32) (result i32) ...)  (func (export "callsImport") (param i32) (result i32) (call log) + 1)
+//   (func (export "grow") (param i32) (result i32) memory.grow)  (func (export "store") (param i32 i32) i32.store8)
+//   (func (export "load") (param i32) (result i32) i32.load8_u)  (func (export "big") (param i64) (result i64) + 1)
+//   (func (export "half") (param f64) (result f64) * 0.5)  (func (export "trap") unreachable)
+//   (func (export "roundtrip") (param externref) (result externref))  (func (export "callAgain") (result i32) (call again) + 10)
+//   (func (export "passRef") (param externref) (result externref) (call seen) and return it)
+//   (table (export "refs") 4 externref)  (memory (export "memory") 1)  (global (export "counter") (mut i32) (i32.const 5))
+//   (export "logAgain" (func $log))  ;; an import, exported again
+const bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,43,9,96,1,127,1,127,96,2,127,127,1,127,96,2,127,127,0,96,1,126,1,126,96,1,124,1,124,96,0,0,96,1,111,1,111,96,0,1,127,96,1,111,0,2,34,3,3,101,110,118,3,108,111,103,0,0,3,101,110,118,5,97,103,97,105,110,0,7,3,101,110,118,4,115,101,101,110,0,8,3,12,11,1,0,0,2,0,3,4,5,6,7,6,4,4,1,111,0,4,5,3,1,0,1,6,6,1,127,1,65,5,11,7,134,1,15,3,97,100,100,0,3,11,99,97,108,108,115,73,109,112,111,114,116,0,4,4,103,114,111,119,0,5,5,115,116,111,114,101,0,6,4,108,111,97,100,0,7,3,98,105,103,0,8,4,104,97,108,102,0,9,4,116,114,97,112,0,10,9,114,111,117,110,100,116,114,105,112,0,11,9,99,97,108,108,65,103,97,105,110,0,12,7,112,97,115,115,82,101,102,0,13,6,109,101,109,111,114,121,2,0,4,114,101,102,115,1,0,7,99,111,117,110,116,101,114,3,0,8,108,111,103,65,103,97,105,110,0,0,10,93,11,7,0,32,0,32,1,106,11,9,0,32,0,16,0,65,1,106,11,6,0,32,0,64,0,11,9,0,32,0,32,1,58,0,0,11,7,0,32,0,45,0,0,11,7,0,32,0,66,1,124,11,14,0,32,0,68,0,0,0,0,0,0,224,63,162,11,3,0,0,11,4,0,32,0,11,7,0,16,1,65,10,106,11,8,0,32,0,16,2,32,0,11]);
+const seen = [];
+let instance;
+const imports = { env: {
+  log: (x) => { if (x === 13) throw new Error("unlucky"); seen.push("log " + x); return 100; },
+  again: () => instance.exports.add(20, 22),
+  seen: (ref) => seen.push(ref),
+} };
+const done = () => console.log("DONE " + count);
+(async () => {
+  try {
+    eq("validate", [WebAssembly.validate(bytes), WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 9]))], [true, false]);
+    const module = await WebAssembly.compile(bytes);
+    eq("imports and exports", [WebAssembly.Module.imports(module).map((i) => i.module + "." + i.name + ":" + i.kind), WebAssembly.Module.exports(module).length],
+      [["env.log:function", "env.again:function", "env.seen:function"], 15]);
+    ({ instance } = await WebAssembly.instantiate(bytes, imports));
+    const x = instance.exports;
+    eq("numbers", [x.add(2, 3), x.add(2 ** 31, 0), x.big(41n), x.half(3), x.add.length, typeof x.add], [5, -2147483648, 42n, 1.5, 2, "function"]);
+    eq("a call into JavaScript and back", [x.callsImport(4), seen.splice(0)], [101, ["log 4"]]);
+    eq("wasm called again from inside a call", x.callAgain(), 52);
+    eq("an import exported again", [x.logAgain(8), seen.splice(0)], [100, ["log 8"]]);
+    let thrown = null;
+    try { x.callsImport(13); } catch (e) { thrown = e.message; }
+    eq("an import's exception goes through wasm", thrown, "unlucky");
+    try { x.trap(); } catch (e) { thrown = [e instanceof WebAssembly.RuntimeError, e.name]; }
+    eq("a trap", thrown, [true, "RuntimeError"]);
+    const memory = x.memory, first = memory.buffer;
+    new Uint8Array(first)[10] = 42; x.store(11, 7);
+    eq("memory is shared", [x.load(10), new Uint8Array(memory.buffer)[11], first.byteLength, memory instanceof WebAssembly.Memory], [42, 7, 65536, true]);
+    eq("memory grown by wasm", [x.grow(1), first.byteLength, memory.buffer.byteLength, new Uint8Array(memory.buffer)[10], x.load(11)], [1, 0, 131072, 42, 7]);
+    eq("memory grown by JavaScript", [memory.grow(1), memory.buffer.byteLength, x.load(10)], [2, 196608, 42]);
+    const thing = { k: 1 };
+    eq("externref", [x.roundtrip(thing) === thing, x.roundtrip(null), x.passRef(thing) === thing, seen.splice(0)[0] === thing, x.roundtrip(undefined)], [true, null, true, true, undefined]);
+    x.refs.set(1, thing);
+    eq("a table of references", [x.refs.length, x.refs.get(1) === thing, x.refs.get(0), x.refs.grow(2), x.refs.length], [4, true, null, 4, 6]);
+    eq("a global", [x.counter.value, (x.counter.value = 9, x.counter.value)], [5, 9]);
+    const own = new WebAssembly.Memory({ initial: 1, maximum: 2 }), g = new WebAssembly.Global({ value: "i64", mutable: true }, 7n);
+    eq("objects made by JavaScript", [own.buffer.byteLength, own.grow(1), g.value, (g.value = 8n, g.value)], [65536, 1, 7n, 8n]);
+    let refused = [];
+    try { own.grow(1); } catch (e) { refused.push(e.name); }
+    try { new WebAssembly.Module(new Uint8Array([1, 2, 3])); } catch (e) { refused.push(e.name); }
+    try { new WebAssembly.Instance(module, { env: { log() {} } }); } catch (e) { refused.push(e.name); }
+    try { x.big(1); } catch (e) { refused.push(e.name); }
+    eq("what is refused", refused, ["RangeError", "CompileError", "LinkError", "TypeError"]);
+    const streamed = await WebAssembly.instantiateStreaming(Promise.resolve(new Response(bytes)), imports);
+    eq("instantiateStreaming", [streamed.instance.exports.add(1, 1), streamed.module instanceof WebAssembly.Module], [2, true]);
+  } catch (e) { count++; console.log("FAIL threw " + e.name + ": " + e.message + " " + e.stack); }
+  done();
+})();
+</script>
+</body></html>

@@ -9,7 +9,8 @@ use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Exception, Function, I
 
 use super::{Engine, JsError, MEMORY_LIMIT, Value, bootstrap, host_call, host_load_module, host_resolve_module};
 
-pub const ENGINE: Engine = Engine { name: "quickjs", create: || Ok(Box::new(Runtime::new()?)), modules: true };
+pub const ENGINE: Engine =
+    Engine { name: "quickjs", create: || Ok(Box::new(Runtime::new()?)), modules: true, wasm: true };
 
 struct Runtime {
     // Kept alive for as long as the context.
@@ -116,6 +117,38 @@ fn describe(error: CaughtError<'_>) -> String {
     }
 }
 
+/// Bytes that belong to Rust (a WebAssembly memory), lent to a script as an ArrayBuffer.
+struct Lent(*mut u8, usize);
+
+// SAFETY: the bytes stay valid until the buffer is detached (dom.js does so before they move)
+// or the runtime is gone (pages drop their runtime before their WebAssembly); see
+// `super::set_external_buffer`. Dropping a `Lent` frees nothing.
+unsafe impl rquickjs::ArrayBufferSource for Lent {
+    fn as_ptr(&self) -> *mut u8 {
+        self.0
+    }
+    fn len(&self) -> usize {
+        self.1
+    }
+}
+
+fn external_buffer<'js>(ctx: Ctx<'js>, id: f64) -> rquickjs::Result<rquickjs::Value<'js>> {
+    match super::external_buffer(id as u64) {
+        Some((ptr, len)) if !ptr.is_null() || len == 0 => {
+            // A zero-length view still needs somewhere to point.
+            let ptr = if len == 0 { std::ptr::NonNull::<u8>::dangling().as_ptr() } else { ptr };
+            Ok(rquickjs::ArrayBuffer::from_source(ctx, Lent(ptr, len))?.into_value())
+        }
+        _ => Ok(rquickjs::Value::new_undefined(ctx)),
+    }
+}
+
+fn detach(value: rquickjs::Value<'_>) {
+    if let Some(mut buffer) = rquickjs::ArrayBuffer::from_value(value) {
+        buffer.detach();
+    }
+}
+
 impl Runtime {
     fn new() -> Result<Runtime, String> {
         let rt = rquickjs::Runtime::new().map_err(|e| e.to_string())?;
@@ -151,7 +184,13 @@ impl Runtime {
             }
         })));
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
-        ctx.with(|ctx| ctx.globals().set("__host", Function::new(ctx.clone(), host)?)).map_err(|e| e.to_string())?;
+        ctx.with(|ctx| {
+            ctx.globals().set("__host", Function::new(ctx.clone(), host)?)?;
+            // WebAssembly memories: an ArrayBuffer over bytes Rust owns, and taking one back.
+            ctx.globals().set("__hostBuffer", Function::new(ctx.clone(), external_buffer)?)?;
+            ctx.globals().set("__hostDetach", Function::new(ctx.clone(), detach)?)
+        })
+        .map_err(|e| e.to_string())?;
         let mut runtime = Runtime { _rt: rt, ctx };
         super::Runtime::eval(&mut runtime, "lineal:dom.js", &bootstrap()).map_err(|e| format!("bootstrap: {e}"))?;
         Ok(runtime)

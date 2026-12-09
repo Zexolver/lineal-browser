@@ -163,6 +163,10 @@ pub fn run_pages(engine: &Engine) -> Vec<String> {
         let found = runtime.block_on(run_page(engine, html, &base, checks));
         failures.extend(found.into_iter().map(|f| format!("{name}: {f}")));
     }
+    if engine.wasm {
+        let found = runtime.block_on(run_page(engine, include_str!("tests/wasm.html"), &base, 16));
+        failures.extend(found.into_iter().map(|f| format!("wasm: {f}")));
+    }
     if engine.modules {
         failures.extend(run_module_page(engine, &runtime).into_iter().map(|f| format!("modules: {f}")));
     }

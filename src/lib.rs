@@ -17,6 +17,7 @@ mod paint;
 mod profile;
 mod script;
 mod ui;
+mod wasm;
 mod websocket;
 mod worker;
 

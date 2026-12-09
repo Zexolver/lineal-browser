@@ -206,6 +206,40 @@ host_ops! {
     WS_SEND = 91,
     /// `(id, code, reason)`
     WS_CLOSE = 92,
+
+    /// WebAssembly (see `wasm.rs` for handles, value tokens and steps).
+    /// `(bytes) -> module`
+    WASM_COMPILE = 100,
+    /// `(module) -> "i\tmodule\tname\tkind" and "e\tname\tkind" lines`
+    WASM_MODULE_INFO = 101,
+    /// `(module, link, imports) -> instance`
+    WASM_INSTANTIATE = 102,
+    /// `(instance) -> "name\tkind\thandle" lines`
+    WASM_EXPORTS = 103,
+    /// `(function, arguments) -> step`
+    WASM_CALL = 104,
+    /// `(call, results) -> step`
+    WASM_RESUME = 105,
+    /// `(call)`
+    WASM_ABORT = 106,
+    /// `(function) -> "params\tresults"`
+    WASM_FUNC_TYPE = 107,
+    /// `(initial, maximum) -> memory`
+    WASM_MEMORY_NEW = 108,
+    /// `(memory, delta) -> "old pages\tgeneration"`
+    WASM_MEMORY_GROW = 109,
+    /// `(memory) -> generation`: its bytes are where the engine can make a buffer of them.
+    WASM_MEMORY_SYNC = 110,
+    /// `(element type, initial, maximum, value) -> table`
+    WASM_TABLE_NEW = 111,
+    /// `(table, action, index, value) -> answer`
+    WASM_TABLE = 112,
+    /// `(type, mutable, value) -> global`
+    WASM_GLOBAL_NEW = 113,
+    /// `(global, action, value) -> answer`
+    WASM_GLOBAL = 114,
+    /// `(bytes) -> bool`
+    WASM_VALIDATE = 115,
 }
 
 /// For engine backends: what an `import` of `specifier` inside the module `referrer` refers to.
@@ -367,6 +401,9 @@ pub struct Engine {
     pub create: fn() -> Result<Box<dyn Runtime>, String>,
     /// Whether [`Runtime::eval_module`] works.
     pub modules: bool,
+    /// Whether the engine can lend Rust's bytes to scripts as an ArrayBuffer (the natives
+    /// `__hostBuffer` and `__hostDetach`), which WebAssembly memories need.
+    pub wasm: bool,
 }
 
 /// The engine compiled into this package, if any.
@@ -408,6 +445,9 @@ thread_local! {
     // The host of the script running right now; see `with_host`.
     static HOST: Cell<Option<*mut (dyn Host + 'static)>> = const { Cell::new(None) };
     static IN_ENGINE: Cell<bool> = const { Cell::new(false) };
+    // Memory that scripts may see as an ArrayBuffer: id -> (address, length). See
+    // `set_external_buffer`.
+    static EXTERNAL: RefCell<std::collections::HashMap<u64, (usize, usize)>> = RefCell::new(std::collections::HashMap::new());
     // Set to make the script running on this thread stop where it is; see `interrupt_when`.
     static INTERRUPT: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { RefCell::new(None) };
     static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -428,6 +468,19 @@ pub fn with_host<R>(host: &mut dyn Host, f: impl FnOnce() -> R) -> R {
     let ptr: *mut (dyn Host + 'static) = unsafe { std::mem::transmute(ptr) };
     let _restore = Restore(HOST.replace(Some(ptr)));
     f()
+}
+
+/// Makes `len` bytes at `ptr` available to scripts on this thread as the ArrayBuffer `id` (a
+/// WebAssembly memory). The bytes must stay where they are until this is called again for `id`
+/// and scripts have let go of the old buffer (`dom.js` detaches it), and until the runtime is
+/// gone.
+pub fn set_external_buffer(id: u64, ptr: *mut u8, len: usize) {
+    EXTERNAL.with_borrow_mut(|map| map.insert(id, (ptr as usize, len)));
+}
+
+/// For engine backends: where the bytes of external buffer `id` are.
+pub fn external_buffer(id: u64) -> Option<(*mut u8, usize)> {
+    EXTERNAL.with_borrow(|map| map.get(&id).map(|&(ptr, len)| (ptr as *mut u8, len)))
 }
 
 /// Scripts on this thread are to stop in their tracks once `flag` is set (a worker that was

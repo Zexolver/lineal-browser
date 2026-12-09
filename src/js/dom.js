@@ -7,6 +7,10 @@
   "use strict";
   const rawHost = global.__host, OP = global.__OPS;
   const inWorker = rawHost(OP.IN_WORKER);
+  // Engines that can lend Rust's bytes to scripts as an ArrayBuffer (WebAssembly memories).
+  const hostBuffer = global.__hostBuffer, hostDetach = global.__hostDetach;
+  delete global.__hostBuffer;
+  delete global.__hostDetach;
   delete global.__host;
   delete global.__OPS;
   // Calls that change the page mark its layout as possibly different (for ResizeObserver).
@@ -2399,6 +2403,199 @@
       socket.dispatchEvent(new CloseEvent("close", { code: a, reason: b, wasClean: c }));
     }
   };
+  // ---- WebAssembly (run by Rust: see `wasm.rs`) ------------------------------------------------
+  // Everything wasm is a numbered handle in Rust; values cross as text tokens. A call that
+  // reaches an import (a JavaScript function) stops there: the import runs here and the call
+  // goes on with what it returned.
+  const WasmError = (name) => { const E = class extends Error { constructor(message) { super(message); this.name = name; } }; Object.defineProperty(E, "name", { value: name }); return E; };
+  const CompileError = WasmError("CompileError"), LinkError = WasmError("LinkError"), RuntimeError = WasmError("RuntimeError");
+  // Rust says which kind of error with a prefix ("LinkError: ...").
+  const wasmHost = (op, a, b, c, d) => {
+    try { return host(op, a, b, c, d); } catch (e) {
+      const m = /^(CompileError|LinkError|RuntimeError|TypeError|RangeError): ([\s\S]*)$/.exec(e && e.message || "");
+      if (!m) throw e;
+      const Kind = { CompileError, LinkError, RuntimeError, TypeError, RangeError }[m[1]];
+      throw new Kind(m[2]);
+    }
+  };
+  const wasmRefs = [undefined], wasmRefIds = new Map(); // externref values JavaScript gave to wasm
+  const WASM_HANDLE = Symbol("wasm handle");
+  const toToken = (type, v) => {
+    switch (type) {
+      case "i32": return String(Number(v) | 0);
+      case "i64": if (typeof v === "number") throw new TypeError("An i64 must be given as a BigInt"); return "i" + BigInt.asIntN(64, BigInt(v));
+      case "f32": case "f64": { const n = Number(v); return Object.is(n, -0) ? "-0" : String(n); }
+      case "externref": {
+        if (v === null) return "n";
+        let h = wasmRefIds.get(v);
+        if (h === undefined) { h = wasmRefs.length; wasmRefs.push(v); wasmRefIds.set(v, h); }
+        return "x" + h;
+      }
+      case "funcref":
+        if (v === null) return "n";
+        if (typeof v === "function" && v[WASM_HANDLE] !== undefined) return "f" + v[WASM_HANDLE];
+        throw new TypeError("Only functions exported by WebAssembly can go in a funcref");
+      default: throw new TypeError("A " + type + " cannot come from JavaScript");
+    }
+  };
+  const fromToken = (t) => {
+    if (t === "n") return null;
+    switch (t[0]) {
+      case "i": return BigInt(t.slice(1));
+      case "x": return wasmRefs[+t.slice(1)];
+      case "f": return wasmFunction(+t.slice(1));
+      default: return Number(t);
+    }
+  };
+  // Memories JavaScript holds a buffer of; when wasm moves or grows them, the buffers are detached.
+  let wasmGeneration = -1;
+  const memoryBuffers = new Map();
+  const noteGeneration = (generation) => {
+    if (generation === wasmGeneration) return;
+    wasmGeneration = generation;
+    for (const buffer of memoryBuffers.values()) hostDetach(buffer);
+    memoryBuffers.clear();
+  };
+  const links = new Map(); // link -> the JavaScript functions an instance imports, by import index
+  let nextLink = 1;
+  // Runs a call to its end, doing the imports it asks for along the way.
+  const wasmSteps = (first) => {
+    let step = first;
+    for (;;) {
+      const parts = step.split("\t");
+      noteGeneration(+parts[1]);
+      if (parts[0] === "r") {
+        const values = parts.slice(2).filter((t) => t !== "").map(fromToken);
+        return values.length === 0 ? undefined : values.length === 1 ? values[0] : values;
+      }
+      const [, , call, link, index, returns, ...args] = parts;
+      let reply;
+      try {
+        const value = links.get(+link)[+index](...args.filter((t) => t !== "").map(fromToken));
+        const types = returns ? returns.split(",") : [];
+        const values = types.length === 1 ? [value] : types.length === 0 ? [] : Array.from(value);
+        reply = types.map((t, i) => toToken(t, values[i])).join("\t");
+      } catch (e) {
+        if (call !== "0") host(OP.WASM_ABORT, +call);
+        throw e;
+      }
+      // Call 0: the function called was the import itself; what it returned is the result.
+      if (call === "0") step = "r\t" + wasmGeneration + "\t" + reply;
+      else step = wasmHost(OP.WASM_RESUME, +call, reply);
+    }
+  };
+  const wasmFunctions = new Map();
+  const wasmFunction = (handle) => {
+    let f = wasmFunctions.get(handle);
+    if (f) return f;
+    const [params] = host(OP.WASM_FUNC_TYPE, handle).split("\t").map((s) => (s ? s.split(",") : []));
+    f = function (...args) { return wasmSteps(wasmHost(OP.WASM_CALL, handle, params.map((t, i) => toToken(t, args[i])).join("\t"))); };
+    Object.defineProperty(f, "length", { value: params.length });
+    Object.defineProperty(f, "name", { value: String(handle) });
+    f[WASM_HANDLE] = handle;
+    wasmFunctions.set(handle, f);
+    return f;
+  };
+  const made = (Kind, handle) => { const o = Object.create(Kind.prototype); o[WASM_HANDLE] = handle; return o; };
+  const wasmObjects = new Map(); // handle -> the Memory, Table or Global for it
+  const wasmObject = (Kind, handle) => { let o = wasmObjects.get(handle); if (!o) { o = made(Kind, handle); wasmObjects.set(handle, o); } return o; };
+  class Memory {
+    constructor(descriptor) {
+      if (!descriptor || descriptor.initial === undefined) throw new TypeError("A memory needs an initial size");
+      this[WASM_HANDLE] = wasmHost(OP.WASM_MEMORY_NEW, Number(descriptor.initial), descriptor.maximum === undefined ? -1 : Number(descriptor.maximum));
+      wasmObjects.set(this[WASM_HANDLE], this);
+    }
+    get buffer() {
+      const h = this[WASM_HANDLE];
+      let buffer = memoryBuffers.get(h);
+      if (!buffer) {
+        noteGeneration(host(OP.WASM_MEMORY_SYNC, h));
+        buffer = hostBuffer(h);
+        memoryBuffers.set(h, buffer);
+      }
+      return buffer;
+    }
+    grow(delta) { const [old, generation] = wasmHost(OP.WASM_MEMORY_GROW, this[WASM_HANDLE], Number(delta)).split("\t"); noteGeneration(+generation); return +old; }
+  }
+  class Table {
+    constructor(descriptor, value) {
+      const element = descriptor && descriptor.element;
+      this[WASM_HANDLE] = wasmHost(OP.WASM_TABLE_NEW, String(element), Number(descriptor.initial), descriptor.maximum === undefined ? -1 : Number(descriptor.maximum),
+        value === undefined ? "n" : toToken(element === "anyfunc" ? "funcref" : String(element), value));
+      wasmObjects.set(this[WASM_HANDLE], this);
+    }
+    get length() { return +host(OP.WASM_TABLE, this[WASM_HANDLE], "size", 0, ""); }
+    get(index) { return fromToken(wasmHost(OP.WASM_TABLE, this[WASM_HANDLE], "get", Number(index), "")); }
+    set(index, value) { const type = host(OP.WASM_TABLE, this[WASM_HANDLE], "type", 0, ""); wasmHost(OP.WASM_TABLE, this[WASM_HANDLE], "set", Number(index), value === undefined ? "n" : toToken(type, value)); }
+    grow(delta, value) { const type = host(OP.WASM_TABLE, this[WASM_HANDLE], "type", 0, ""); return +wasmHost(OP.WASM_TABLE, this[WASM_HANDLE], "grow", Number(delta), value === undefined ? "n" : toToken(type, value)); }
+  }
+  class Global {
+    constructor(descriptor, value) {
+      const type = descriptor && descriptor.value;
+      const token = value === undefined ? (type === "i64" ? "i0" : type === "externref" || type === "anyfunc" || type === "funcref" ? "n" : "0") : toToken(type === "anyfunc" ? "funcref" : type, value);
+      this[WASM_HANDLE] = wasmHost(OP.WASM_GLOBAL_NEW, String(type), !!descriptor.mutable, token);
+      wasmObjects.set(this[WASM_HANDLE], this);
+    }
+    get value() { return fromToken(wasmHost(OP.WASM_GLOBAL, this[WASM_HANDLE], "get", "")); }
+    set value(v) { const [type] = host(OP.WASM_GLOBAL, this[WASM_HANDLE], "type", "").split("\t"); wasmHost(OP.WASM_GLOBAL, this[WASM_HANDLE], "set", toToken(type, v)); }
+    valueOf() { return this.value; }
+  }
+  const wasmBytes = (source) => {
+    if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) return bytesToBinary(toBytes(source));
+    throw new TypeError("WebAssembly needs the module's bytes (an ArrayBuffer or a typed array)");
+  };
+  class Module {
+    constructor(bytes) { this[WASM_HANDLE] = wasmHost(OP.WASM_COMPILE, wasmBytes(bytes)); }
+    static _info(m) { return host(OP.WASM_MODULE_INFO, m[WASM_HANDLE]).split("\n").filter(Boolean).map((l) => l.split("\t")); }
+    static imports(m) { return Module._info(m).filter((p) => p[0] === "i").map(([, module, name, kind]) => ({ module, name, kind })); }
+    static exports(m) { return Module._info(m).filter((p) => p[0] === "e").map(([, name, kind]) => ({ name, kind })); }
+    static customSections() { return []; }
+  }
+  class Instance {
+    constructor(module, importObject) {
+      if (!(module instanceof Module)) throw new TypeError("An instance needs a WebAssembly.Module");
+      const fns = [], link = nextLink++;
+      const spec = Module.imports(module).map(({ module: space, name, kind }, i) => {
+        const namespace = importObject ? importObject[space] : undefined;
+        if (namespace === null || (typeof namespace !== "object" && typeof namespace !== "function")) throw new TypeError("The imports have no module '" + space + "'");
+        const v = namespace[name];
+        if (kind === "function") {
+          if (typeof v !== "function") throw new LinkError("Import " + space + "." + name + " must be a function");
+          if (v[WASM_HANDLE] !== undefined) return "h" + v[WASM_HANDLE];
+          fns[i] = v;
+          return "f";
+        }
+        if (kind === "global" && (typeof v === "number" || typeof v === "bigint")) return "g" + (typeof v === "bigint" ? "i" + v : String(v));
+        const Kind = { memory: Memory, table: Table, global: Global }[kind];
+        if (!(v instanceof Kind)) throw new LinkError("Import " + space + "." + name + " must be a WebAssembly." + Kind.name);
+        return "h" + v[WASM_HANDLE];
+      });
+      links.set(link, fns);
+      const id = wasmHost(OP.WASM_INSTANTIATE, module[WASM_HANDLE], link, spec.join("\t"));
+      const exports = Object.create(null);
+      for (const line of host(OP.WASM_EXPORTS, id).split("\n").filter(Boolean)) {
+        const [name, kind, handle] = line.split("\t");
+        exports[name] = kind === "function" ? wasmFunction(+handle) : wasmObject({ memory: Memory, table: Table, global: Global }[kind], +handle);
+      }
+      this.exports = Object.freeze(exports);
+    }
+  }
+  const later = (fn) => new Promise((resolve, reject) => setTimeout(() => { try { resolve(fn()); } catch (e) { reject(e); } }, 0));
+  const WebAssembly = {
+    Module, Instance, Memory, Table, Global, CompileError, LinkError, RuntimeError,
+    validate(bytes) { return !!host(OP.WASM_VALIDATE, wasmBytes(bytes)); },
+    compile(bytes) { return later(() => new Module(bytes)); },
+    instantiate(source, imports) {
+      return later(() => {
+        if (source instanceof Module) return new Instance(source, imports);
+        const module = new Module(source);
+        return { module, instance: new Instance(module, imports) };
+      });
+    },
+    async compileStreaming(response) { return WebAssembly.compile(await (await response).arrayBuffer()); },
+    async instantiateStreaming(response, imports) { return WebAssembly.instantiate(await (await response).arrayBuffer(), imports); },
+  };
+  Object.defineProperty(WebAssembly, Symbol.toStringTag, { value: "WebAssembly" });
   // A worker, as its page sees it: a script running on a thread of its own, reached by messages.
   const workers = new Map();
   class Worker extends EventTarget {
@@ -2994,6 +3191,7 @@
       Window: function Window() { throw new TypeError("Illegal constructor"); },
       NodeFilter: { SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     }, everywhere, exported));
+    if (hostBuffer) define(global, { WebAssembly });
     global.Window.prototype = windowProto;
   }
 
