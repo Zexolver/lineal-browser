@@ -1569,11 +1569,34 @@
     elementFromPoint() { return null; }
     getSelection() { return global.getSelection(); }
   }
+  // The CSS object model's rule classes. Rules scripts insert through CSSOM aren't applied, but
+  // the classes are here: pages test for them (claude.ai checks CSSLayerBlockRule, for cascade
+  // layers, which the style engine has).
+  class CSSRule {
+    constructor(text, type) { this.cssText = String(text || ""); this.type = type || 1; this.parentRule = null; this.parentStyleSheet = null; }
+  }
+  Object.assign(CSSRule, { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, NAMESPACE_RULE: 10, COUNTER_STYLE_RULE: 11, SUPPORTS_RULE: 12, FONT_FEATURE_VALUES_RULE: 14 });
+  class CSSGroupingRule extends CSSRule { constructor(text, type) { super(text, type); this.cssRules = []; } insertRule(rule, index) { this.cssRules.splice(index || 0, 0, new CSSRule(rule)); return index || 0; } deleteRule(index) { this.cssRules.splice(index, 1); } }
+  class CSSStyleRule extends CSSGroupingRule { get selectorText() { return this.cssText.split("{")[0].trim(); } }
+  class CSSConditionRule extends CSSGroupingRule { get conditionText() { return this.cssText.replace(/^@\S+\s*/, "").split("{")[0].trim(); } }
+  class CSSMediaRule extends CSSConditionRule { get media() { return { mediaText: this.conditionText }; } }
+  class CSSSupportsRule extends CSSConditionRule {}
+  class CSSContainerRule extends CSSConditionRule {}
+  class CSSLayerBlockRule extends CSSGroupingRule {}
+  class CSSLayerStatementRule extends CSSRule {}
+  class CSSImportRule extends CSSRule {}
+  class CSSFontFaceRule extends CSSRule {}
+  class CSSKeyframesRule extends CSSRule {}
+  class CSSKeyframeRule extends CSSRule {}
+  class CSSNamespaceRule extends CSSRule {}
+  class CSSPropertyRule extends CSSRule {}
+  class CSSScopeRule extends CSSGroupingRule {}
+  class CSSStartingStyleRule extends CSSGroupingRule {}
   class CSSStyleSheet {
     constructor() { this.cssRules = []; this.rules = this.cssRules; this.disabled = false; this.media = { mediaText: "" }; }
     replace(text) { this.replaceSync(text); return Promise.resolve(this); }
     replaceSync(text) { this._text = String(text); }
-    insertRule(rule, index) { this.cssRules.splice(index === undefined ? 0 : index, 0, { cssText: String(rule) }); return index || 0; }
+    insertRule(rule, index) { this.cssRules.splice(index === undefined ? 0 : index, 0, new CSSRule(rule)); return index || 0; }
     deleteRule(index) { this.cssRules.splice(index, 1); }
   }
 
@@ -3908,7 +3931,9 @@
       IntersectionObserver, ResizeObserver,
       PerformanceObserver: Object.assign(class PerformanceObserver extends Observer {}, { supportedEntryTypes: [] }),
       Node, CharacterData, Text, Comment, Element, HTMLElement, SVGElement, HTMLUnknownElement, DocumentFragment, Document, HTMLDocument: Document,
-      NodeList, HTMLCollection, DOMTokenList, Attr, TreeWalker, NodeIterator, Range, ShadowRoot, CSSStyleSheet, Notification, Image, Audio, DOMParser, XMLSerializer,
+      NodeList, HTMLCollection, DOMTokenList, Attr, TreeWalker, NodeIterator, Range, ShadowRoot,
+      CSSRule, CSSGroupingRule, CSSStyleRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule,
+      CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSNamespaceRule, CSSPropertyRule, CSSScopeRule, CSSStartingStyleRule, CSSStyleSheet, Notification, Image, Audio, DOMParser, XMLSerializer,
       Window: function Window() { throw new TypeError("Illegal constructor"); },
       NodeFilter: { SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     }, everywhere, exported));
