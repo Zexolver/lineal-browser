@@ -75,6 +75,9 @@ const fails = async (name, promise, kind) => { try { await promise; eq(name, "re
     eq("XMLHttpRequest", [xhr[0].status, JSON.parse(xhr[0].responseText).body, xhr[0].getResponseHeader("Content-Type"), xhr[1], xhr[0].readyState], [200, '{"x":2}', "application/json", [1, 2, 3, 4], 4]);
     const xj = await new Promise((resolve) => { const x = new XMLHttpRequest(); x.responseType = "json"; x.addEventListener("loadend", () => resolve(x)); x.open("GET", "/json"); x.send(); });
     eq("XMLHttpRequest json", [xj.response.n, xj.status], [3, 200]);
+    const xp = await new Promise((resolve) => { const x = new XMLHttpRequest(); x.onload = (e) => resolve(e); x.open("GET", "/json"); x.send(); });
+    const pe = new ProgressEvent("progress", { lengthComputable: true, loaded: 5, total: 10 });
+    eq("ProgressEvent", [xp instanceof ProgressEvent, xp.lengthComputable, xp.loaded > 0, pe.loaded, pe.total, pe instanceof Event], [true, true, true, 5, 10, true]);
     const xe = await new Promise((resolve) => { const x = new XMLHttpRequest(); x.onerror = () => resolve("error:" + x.status); x.onload = () => resolve("load"); x.open("GET", OTHER + "/closed"); x.send(); });
     eq("XMLHttpRequest blocked by CORS", xe, "error:0");
 

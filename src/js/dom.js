@@ -183,6 +183,9 @@
   class MessageEvent extends Event {
     constructor(type, init) { super(type, init); init = init || {}; this.data = init.data; this.origin = init.origin || ""; this.lastEventId = init.lastEventId || ""; this.ports = init.ports || []; this.source = init.source || null; }
   }
+  class ProgressEvent extends Event {
+    constructor(type, init) { super(type, init); init = init || {}; this.lengthComputable = !!init.lengthComputable; this.loaded = Number(init.loaded) || 0; this.total = Number(init.total) || 0; }
+  }
 
   // Called without a receiver (a bare `addEventListener(...)` in strict code), these act on the
   // global object, as the methods of a browser's global do.
@@ -3365,7 +3368,7 @@
     _finish(result) {
       setTimeout(() => {
         this.readyState = 2; this.result = result;
-        for (const type of ["load", "loadend"]) { const ev = new Event(type); if (typeof this["on" + type] === "function") guarded(this["on" + type], this, [ev]); this.dispatchEvent(ev); }
+        for (const type of ["load", "loadend"]) { const ev = new ProgressEvent(type); if (typeof this["on" + type] === "function") guarded(this["on" + type], this, [ev]); this.dispatchEvent(ev); }
       }, 0);
     }
     readAsText(blob) { this.readyState = 1; this._finish(utf8Decode(blob._bytes)); }
@@ -3714,7 +3717,7 @@
       this.upload = new XMLHttpRequestUpload();
       this._headers = new Headers(); this._response = null; this._text = ""; this._value = null; this._controller = null; this._sent = false;
     }
-    _fire(type) { const ev = new Event(type); ev.loaded = this._text.length; ev.total = this._text.length; ev.lengthComputable = true; this.dispatchEvent(ev); }
+    _fire(type) { const n = this._text.length; this.dispatchEvent(type === "readystatechange" ? new Event(type) : new ProgressEvent(type, { lengthComputable: true, loaded: n, total: n })); }
     _state(n) { this.readyState = n; this._fire("readystatechange"); }
     open(method, url, async) {
       if (async === false) throw new DOMException("Synchronous XMLHttpRequest is not supported", "NotSupportedError");
@@ -3950,7 +3953,7 @@
   const everywhere = {
     self: global, navigator, performance, isSecureContext: true, name: "",
     structuredClone: (v) => clone(v), reportError: report, btoa, atob,
-    Event, CustomEvent, ErrorEvent, PromiseRejectionEvent, MessageEvent, EventTarget, AbortController, AbortSignal, DOMException,
+    Event, CustomEvent, ErrorEvent, PromiseRejectionEvent, MessageEvent, ProgressEvent, EventTarget, AbortController, AbortSignal, DOMException,
     CryptoKey, URL, URLSearchParams, TextEncoder, TextDecoder, MessageChannel, MessagePort,
     fetch, Headers, Request, Response, XMLHttpRequest, XMLHttpRequestUpload, FormData, Blob, File, FileReader, ReadableStream,
     crypto, BroadcastChannel, WritableStream, TransformStream, CompressionStream, DecompressionStream, TextDecoderStream, TextEncoderStream,
