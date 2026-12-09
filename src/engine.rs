@@ -326,11 +326,36 @@ fn clips_all(value: &str, width: f32, height: f32) -> bool {
 /// Each is (node, the width it was broken at, its box's width) in bits.
 fn stale_text(doc: &BaseDocument) -> Vec<(blitz_dom::NodeId, u32, u32)> {
     let scale = doc.viewport().scale();
+    let tree = doc.tree();
     STUCK_TEXT.with_borrow(|stuck| {
-        doc.tree()
-            .iter()
+        tree.iter()
             .filter_map(|(id, node)| {
+                if !node.is_element() {
+                    return None;
+                }
+                // A block in a block that has width, laid out with none of its own (and not
+                // asking for that), was skipped by the layout: its parent kept a measurement's
+                // size. GitHub's repository sidebar, once React had filled it in.
+                if node.final_layout().size.width == 0.0
+                    && in_block_flow(node)
+                    && node.style().size.width.is_auto()
+                    && node.style().max_size.width.is_auto()
+                    && let Some(parent_id) = node.layout_parent.get()
+                    && let Some(parent) = tree.get(parent_id)
+                    && in_block_flow(parent)
+                {
+                    let p = parent.unrounded_layout();
+                    let width = p.size.width - p.padding.left - p.padding.right - p.border.left - p.border.right;
+                    let key = (parent_id, width.to_bits(), 0);
+                    return (width > 1.0 && !stuck.contains(&key)).then_some(key);
+                }
                 let text = node.element_data()?.inline_layout_data.as_ref()?;
+                // Text laid out from nodes that are gone: what is under the mouse would be looked
+                // up among them, and Blitz panics on a missing node.
+                if text.layout.styles().iter().any(|style| !tree.contains_key(style.brush.id)) {
+                    let key = (id, u32::MAX, u32::MAX);
+                    return (!stuck.contains(&key)).then_some(key);
+                }
                 let l = node.unrounded_layout();
                 let width = l.size.width
                     - l.padding.left
@@ -356,6 +381,16 @@ fn stale_text(doc: &BaseDocument) -> Vec<(blitz_dom::NodeId, u32, u32)> {
             })
             .collect()
     })
+}
+
+/// Whether an element is a block box in normal flow (not floated or taken out of it).
+fn in_block_flow(node: &blitz_dom::Node) -> bool {
+    use style::computed_values::float::T as Float;
+    use style::computed_values::position::T as Position;
+    let Some(styles) = node.primary_styles() else { return false };
+    matches!(styles.clone_position(), Position::Static | Position::Relative | Position::Sticky)
+        && styles.clone_float() == Float::None
+        && styles.clone_display() == style::values::specified::box_::Display::Block
 }
 
 thread_local! {
@@ -764,7 +799,17 @@ impl Page {
         }
     }
 
+    /// Blitz finds what is under the pointer in the last layout, which must not describe nodes
+    /// that have changed (or gone) since: it panics on a missing one.
+    fn layout_for_pointer(&mut self) {
+        let root = self.doc.root_node();
+        if root.has_dirty_descendants() || root.has_damaged_descendants() {
+            self.update();
+        }
+    }
+
     fn send(&mut self, event: UiEvent) {
+        self.layout_for_pointer();
         let Some(script) = &mut self.script else {
             let mut driver = blitz_dom::EventDriver::new(&mut self.doc, blitz_dom::NoopEventHandler);
             driver.handle_ui_event(event);
@@ -822,7 +867,8 @@ impl Page {
     }
 
     /// The link under a cell, if any.
-    pub fn link_at(&self, col: usize, row: usize) -> Option<Url> {
+    pub fn link_at(&mut self, col: usize, row: usize) -> Option<Url> {
+        self.layout_for_pointer();
         let x = ((col as f64 + 0.5) * CELL_W) as f32;
         let y = self.row_y(row) as f32;
         let mut id = self.doc.element_from_point(x, y);
@@ -1918,6 +1964,22 @@ mod script_input_tests {
         let cell = |col: usize, row: usize| &grid.cells[row * grid.cols + col];
         assert_eq!((cell(0, 1).ch, cell(1, 1).ch), ('y', 'x'));
         assert_ne!(cell(1, 1).bg, cell(0, 1).bg, "the cell after the caret is shown in reverse");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_mouse_on_text_a_script_just_replaced_is_safe() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let html = r#"<!doctype html><body style="margin:0"><p id="p">some words to point at</p><p><a href="/x">a link here</a></p>
+            <script>window.swap = () => { const p = document.getElementById("p"); p.textContent = ""; p.append("new text"); document.querySelector("a").textContent = "other"; };</script>"#;
+        let mut page = page_of(tx, html);
+        page.paint();
+        // The layout still describes the old text nodes when the mouse arrives.
+        page.run_script("swap()");
+        page.mouse_move(3, 0);
+        page.mouse_move(3, 1);
+        let _ = page.link_at(3, 1);
+        page.click(3, 0);
+        assert!(page.paint().text().contains("new text"));
     }
 
     #[tokio::test(flavor = "current_thread")]

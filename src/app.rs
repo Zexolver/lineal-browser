@@ -741,7 +741,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Middle) => {
                 // As in Firefox: a link opens in a new tab behind this one; a tab closes.
-                if let Some(url) = cell.and_then(|(c, r)| self.page.as_ref()?.link_at(c, r)) {
+                if let Some(url) = cell.and_then(|(c, r)| self.page.as_mut()?.link_at(c, r)) {
                     self.new_tab(Request::get(url), false);
                 } else if m.row == self.toolbar.tab_row
                     && let Some(i) = self.toolbar.tabs.iter().position(|&(a, b, _)| m.column >= a && m.column < b)
