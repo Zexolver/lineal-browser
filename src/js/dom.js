@@ -852,7 +852,27 @@
     get isContentEditable() { return false; }
     get contentEditable() { return this.getAttribute("contenteditable") || "inherit"; }
     set contentEditable(v) { this.setAttribute("contenteditable", v); }
-    click() { this.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); }
+    // A click made by a script does what a click by hand does to the control it lands on,
+    // unless a listener says no: a checkbox is ticked, a form submitted, a link followed.
+    click() {
+      if (this.disabled) return;
+      const box = this._name === "input" && /^(checkbox|radio)$/.test(this.type) ? this : null;
+      const before = box && box.checked;
+      if (box) box.checked = box.type === "radio" ? true : !before;
+      const go = this.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: global, detail: 1 }));
+      if (box) {
+        if (!go) box.checked = before;
+        else if (box.checked !== before) { box.dispatchEvent(new Event("input", { bubbles: true })); box.dispatchEvent(new Event("change", { bubbles: true })); }
+        return;
+      }
+      const control = go && this.closest("button, input, label, a[href]");
+      if (!control || control.disabled) return;
+      if (control._name === "label") { const to = control.control; if (to && to !== this && !to.contains(this)) to.click(); }
+      else if (control._name === "a") { if (!control.hasAttribute("download") && /^(https?|file):/.test(control.href)) global.location.href = control.href; }
+      else if (!control.form) return;
+      else if (isSubmitter(control)) control.form.requestSubmit(control);
+      else if (control.type === "reset") control.form.reset();
+    }
     focus() { moveFocus(this, true); }
     blur() { if (document.activeElement === this) moveFocus(null, true); }
   }

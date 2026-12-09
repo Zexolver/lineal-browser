@@ -208,6 +208,18 @@ section("forms", () => {
   $("in").value = "typed"; $("cb").checked = false; $("sel").value = "a";
   eq("after set", [$("in").value, $("cb").checked, $("sel").value, $("sel").selectedOptions.length], ["typed", false, "a", 1]);
   eq("form", [$("in").form === $("form"), $("form").elements.length >= 5, $("form").method, $("form").action.endsWith("/submit"), $("btn").type], [true, true, "post", true, "submit"]);
+  // A click made by a script does what one made by hand does.
+  const did = [];
+  $("form").addEventListener("submit", (e) => { e.preventDefault(); did.push("submit by " + e.submitter.id); }, { once: true });
+  $("btn").click();
+  $("cb").addEventListener("change", () => did.push("change " + $("cb").checked));
+  $("cb").click();
+  const refuse = (e) => e.preventDefault();
+  $("cb").addEventListener("click", refuse); $("cb").click(); $("cb").removeEventListener("click", refuse);
+  did.push("refused stays " + $("cb").checked);
+  const label = document.createElement("label"); label.htmlFor = "cb"; label.textContent = "tick"; document.body.appendChild(label);
+  label.click(); label.remove();
+  eq("click()", did, ["submit by btn", "change true", "refused stays true", "change false"]);
   $("in").disabled = true;
   eq("boolean reflection", [$("in").hasAttribute("disabled"), $("in").disabled], [true, true]);
   const link = $("link");
