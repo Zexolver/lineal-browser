@@ -480,6 +480,15 @@ async fn dump(
     if blocker.blocked() > 0 {
         eprintln!("lineal: blocked {} ad/tracker request(s)", blocker.blocked());
     }
+    if console {
+        let (js, nodes) = page.memory();
+        if let Some((bytes, objects)) = js {
+            eprintln!(
+                "lineal: [debug] JavaScript heap {:.1} MB, {objects} objects; {nodes} document nodes",
+                bytes as f64 / 1048576.0
+            );
+        }
+    }
     // What the page's scripts kept (cookies they set, `localStorage`).
     let _ = jar.save();
     let _ = client.storage.save();

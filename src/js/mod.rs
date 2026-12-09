@@ -453,6 +453,11 @@ pub trait Runtime {
     fn eval_module(&mut self, _url: &str, _source: &str) -> Result<(), JsError> {
         Err(JsError::Thrown("This JavaScript engine cannot load ES modules yet".into()))
     }
+
+    /// How much memory the engine holds for this runtime (bytes, and live objects), if it says.
+    fn memory(&self) -> Option<(usize, usize)> {
+        None
+    }
 }
 
 /// A JavaScript engine Lineal can be built with.

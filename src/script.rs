@@ -1415,6 +1415,11 @@ impl Scripting {
         self.advance(doc);
     }
 
+    /// The engine's memory for this page: bytes and live objects, if it says.
+    pub fn memory(&self) -> Option<(usize, usize)> {
+        self.rt.memory()
+    }
+
     /// Text the page copied (taken, not kept).
     pub fn take_clipboard(&mut self) -> Option<String> {
         self.state.clipboard.take()

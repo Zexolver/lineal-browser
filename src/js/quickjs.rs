@@ -202,6 +202,11 @@ impl Runtime {
 }
 
 impl super::Runtime for Runtime {
+    fn memory(&self) -> Option<(usize, usize)> {
+        let usage = self._rt.memory_usage();
+        Some((usage.malloc_size.max(0) as usize, usage.obj_count.max(0) as usize))
+    }
+
     fn eval(&mut self, name: &str, source: &str) -> Result<(), JsError> {
         self.ctx.with(|ctx| {
             let mut options = EvalOptions::default();

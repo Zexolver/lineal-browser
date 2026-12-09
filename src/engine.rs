@@ -261,6 +261,12 @@ impl Page {
         }
     }
 
+    /// The JavaScript engine's memory for this page (bytes, live objects), and how many nodes the
+    /// document has.
+    pub fn memory(&self) -> (Option<(usize, usize)>, usize) {
+        (self.script.as_ref().and_then(|s| s.memory()), self.doc.tree().len())
+    }
+
     /// Text the page's scripts copied to the clipboard (taken, not kept).
     pub fn take_clipboard(&mut self) -> Option<String> {
         self.script.as_mut().and_then(|s| s.take_clipboard())
