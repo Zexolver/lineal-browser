@@ -174,6 +174,8 @@ host_ops! {
     RANDOM = 11,
     /// `(algorithm, bytes) -> digest bytes`: SHA-1, SHA-256, SHA-384 or SHA-512.
     DIGEST = 12,
+    /// `(hash, password bytes, salt bytes, iterations, length) -> key bytes`: PBKDF2 with HMAC.
+    PBKDF2 = 13,
 }
 
 /// For engine backends: what an `import` of `specifier` inside the module `referrer` refers to.
@@ -429,6 +431,28 @@ pub fn host_call(op: u32, args: &[Value]) -> Result<Value, String> {
                 args.get(1).and_then(Value::str).unwrap_or("").chars().map(|c| c as u32 as u8).collect();
             let digest = ring::digest::digest(algorithm, &data);
             return Ok(Value::Str(digest.as_ref().iter().map(|b| *b as char).collect()));
+        }
+        op::PBKDF2 => {
+            let bytes = |i: usize| -> Vec<u8> {
+                args.get(i).and_then(Value::str).unwrap_or("").chars().map(|c| c as u32 as u8).collect()
+            };
+            let number = |i: usize| args.get(i).and_then(Value::num).unwrap_or(0.0);
+            let algorithm = match args.first().and_then(Value::str).unwrap_or("").to_ascii_uppercase().as_str() {
+                "SHA-1" => ring::pbkdf2::PBKDF2_HMAC_SHA1,
+                "SHA-256" => ring::pbkdf2::PBKDF2_HMAC_SHA256,
+                "SHA-384" => ring::pbkdf2::PBKDF2_HMAC_SHA384,
+                "SHA-512" => ring::pbkdf2::PBKDF2_HMAC_SHA512,
+                other => return Err(format!("Unrecognized hash '{other}' for PBKDF2")),
+            };
+            // A page decides the amount of work; this bounds how long one call can hold things up.
+            let iterations = number(3);
+            if !(1.0..=10_000_000.0).contains(&iterations) {
+                return Err("PBKDF2 takes between 1 and 10,000,000 iterations here".into());
+            }
+            let iterations = std::num::NonZeroU32::new(iterations as u32).ok_or("PBKDF2 needs iterations")?;
+            let mut key = vec![0u8; number(4).clamp(0.0, 4096.0) as usize];
+            ring::pbkdf2::derive(algorithm, iterations, &bytes(2), &bytes(1), &mut key);
+            return Ok(Value::Str(key.iter().map(|b| *b as char).collect()));
         }
         _ => {}
     }

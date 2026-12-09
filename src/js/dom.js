@@ -2003,6 +2003,18 @@
   };
   const hex = (n, width) => n.toString(16).padStart(width, "0");
   const unsupported = (what) => () => Promise.reject(new DOMException(what + " is not supported", "NotSupportedError"));
+  // Key material never leaves the page's own script world, so a key is its bytes and a note of
+  // what it is for.
+  class CryptoKey {
+    constructor(algorithm, usages, raw) { this.type = "secret"; this.extractable = false; this.algorithm = algorithm; this.usages = Array.from(usages || []); this._raw = raw; }
+  }
+  const algorithmName = (a) => String(typeof a === "string" ? a : a && a.name).toUpperCase();
+  const promised = (fn) => { try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e instanceof DOMException || e instanceof TypeError ? e : new DOMException(e.message, "OperationError")); } };
+  const pbkdf2 = (algorithm, key, bits) => {
+    if (algorithmName(algorithm) !== "PBKDF2" || !(key instanceof CryptoKey) || key.algorithm.name !== "PBKDF2") throw new DOMException("Only PBKDF2 keys can be derived from here", "NotSupportedError");
+    if (!(bits > 0) || bits % 8) throw new DOMException("The length must be a multiple of 8 bits", "OperationError");
+    return binaryToBytes(host(OP.PBKDF2, algorithmName(algorithm.hash), bytesToBinary(key._raw), bytesToBinary(toBytes(algorithm.salt)), Number(algorithm.iterations), bits / 8));
+  };
   const crypto = {
     getRandomValues(array) {
       if (!ArrayBuffer.isView(array) || array instanceof Float32Array || array instanceof Float64Array) throw new TypeError("getRandomValues needs an integer typed array");
@@ -2021,9 +2033,17 @@
         try { return Promise.resolve(binaryToBytes(host(OP.DIGEST, typeof algorithm === "string" ? algorithm : algorithm.name, bytesToBinary(toBytes(data)))).buffer); }
         catch (e) { return Promise.reject(new DOMException(e.message, "NotSupportedError")); }
       },
-      importKey: unsupported("crypto.subtle.importKey"), generateKey: unsupported("crypto.subtle.generateKey"), exportKey: unsupported("crypto.subtle.exportKey"),
+      // Keys: PBKDF2 only so far (what proof-of-work checks before a sign-in ask for).
+      importKey(format, data, algorithm, extractable, usages) {
+        return promised(() => {
+          if (format !== "raw" || algorithmName(algorithm) !== "PBKDF2") throw new DOMException("Only raw PBKDF2 keys can be imported here", "NotSupportedError");
+          return new CryptoKey({ name: "PBKDF2" }, usages, toBytes(data).slice());
+        });
+      },
+      deriveBits(algorithm, key, length) { return promised(() => pbkdf2(algorithm, key, length).buffer); },
+      generateKey: unsupported("crypto.subtle.generateKey"), exportKey: unsupported("crypto.subtle.exportKey"),
       encrypt: unsupported("crypto.subtle.encrypt"), decrypt: unsupported("crypto.subtle.decrypt"), sign: unsupported("crypto.subtle.sign"),
-      verify: unsupported("crypto.subtle.verify"), deriveKey: unsupported("crypto.subtle.deriveKey"), deriveBits: unsupported("crypto.subtle.deriveBits"),
+      verify: unsupported("crypto.subtle.verify"), deriveKey: unsupported("crypto.subtle.deriveKey"),
       wrapKey: unsupported("crypto.subtle.wrapKey"), unwrapKey: unsupported("crypto.subtle.unwrapKey"),
     },
   };
@@ -2503,7 +2523,7 @@
     open() { return null; }, postMessage(data) { setTimeout(() => global.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: global.origin, source: global })), 0); },
     structuredClone: (v) => clone(v), reportError: report, btoa, atob,
     Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent,
-    PopStateEvent, HashChangeEvent, MessageEvent, TransitionEvent, AnimationEvent, Animation, KeyframeEffect, AnimationPlaybackEvent, EventTarget, AbortController, AbortSignal, DOMException, MutationObserver,
+    PopStateEvent, HashChangeEvent, MessageEvent, CryptoKey, TransitionEvent, AnimationEvent, Animation, KeyframeEffect, AnimationPlaybackEvent, EventTarget, AbortController, AbortSignal, DOMException, MutationObserver,
     IntersectionObserver, ResizeObserver,
     PerformanceObserver: Object.assign(class PerformanceObserver extends Observer {}, { supportedEntryTypes: [] }),
     Node, CharacterData, Text, Comment, Element, HTMLElement, SVGElement, HTMLUnknownElement, DocumentFragment, Document, HTMLDocument: Document,

@@ -340,6 +340,12 @@ section("crypto", () => {
   crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc")).then((buf) => {
     window.__sha = Array.from(new Uint8Array(buf), (x) => x.toString(16).padStart(2, "0")).join("");
   });
+  // PBKDF2, against a published test vector.
+  const text = (t) => new TextEncoder().encode(t);
+  crypto.subtle.importKey("raw", text("password"), { name: "PBKDF2" }, false, ["deriveBits"])
+    .then((key) => crypto.subtle.deriveBits({ name: "PBKDF2", salt: text("salt"), iterations: 2, hash: "SHA-256" }, key, 256))
+    .then((bits) => { window.__pbkdf2 = Array.from(new Uint8Array(bits), (x) => x.toString(16).padStart(2, "0")).join(""); }, (e) => { window.__pbkdf2 = String(e); });
+  crypto.subtle.importKey("jwk", {}, { name: "AES-GCM" }, false, []).catch((e) => { window.__nokey = e.name; });
 });
 
 section("smaller things", () => {
@@ -464,6 +470,7 @@ setTimeout(() => {
     "onfinish finished opacity=1 transform=none at 60", "starts running opacity= listed=true", "the page's own height stays 2px",
   ]);
   eq("SHA-256 of 'abc'", window.__sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  eq("PBKDF2", [window.__pbkdf2, window.__nokey], ["ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43", "NotSupportedError"]);
   console.log("DONE " + count);
 }, 200);
 </script>
