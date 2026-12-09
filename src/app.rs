@@ -337,8 +337,49 @@ impl App {
         if retitled {
             self.title = title;
         }
-        // `history.pushState`: the address changed though nothing was loaded.
+        // What scripts did to the history (`history.pushState` and its kin): entries of the
+        // same page, which Back and Forward move between without loading anything.
         let mut readdressed = false;
+        let changes = if self.loading.is_none() {
+            self.page.as_mut().map(|p| p.take_history_changes()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for change in changes {
+            use crate::script::HistoryChange;
+            match change {
+                HistoryChange::Pushed(url) => {
+                    self.save_scroll();
+                    self.history.truncate(self.index + 1);
+                    self.history.push(Entry { req: Request::get(url), scroll: 0.0, doc: None });
+                    self.index = self.history.len() - 1;
+                }
+                HistoryChange::Replaced(url) => {
+                    if let Some(e) = self.history.get_mut(self.index) {
+                        // The source kept for this entry is that of the address it was loaded from.
+                        let same_page = |u: &Url| {
+                            (
+                                u.scheme().to_owned(),
+                                u.host_str().map(str::to_owned),
+                                u.path().to_owned(),
+                                u.query().map(str::to_owned),
+                            )
+                        };
+                        if same_page(&e.req.url) != same_page(&url) {
+                            e.doc = None;
+                        }
+                        e.req = Request::get(url);
+                    }
+                }
+                HistoryChange::Moved(delta) => {
+                    if let Some(new) = self.index.checked_add_signed(delta).filter(|&i| i < self.history.len()) {
+                        self.index = new;
+                    }
+                }
+                HistoryChange::Go(delta) => self.go(delta),
+            }
+        }
+        let Some(page) = &self.page else { return false };
         if self.loading.is_none()
             && let Some(url) = page.script_location().filter(|u| **u != self.url)
         {
@@ -368,6 +409,11 @@ impl App {
 
     fn go(&mut self, delta: isize) {
         let Some(new) = self.index.checked_add_signed(delta).filter(|&i| i < self.history.len()) else { return };
+        // Between entries the page made itself, the page does the moving (and says so: see
+        // `after_scripts`).
+        if self.loading.is_none() && self.page.as_mut().is_some_and(|p| p.script_traverse(delta)) {
+            return;
+        }
         self.save_scroll();
         self.index = new;
         let (req, scroll, doc) = {

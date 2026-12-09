@@ -1711,12 +1711,47 @@
     get() { return parseURL(host(OP.LOCATION))[i + 1]; },
     set(v) { const packed = host(OP.URL_SET, host(OP.LOCATION), part, String(v)); if (packed !== null) host(OP.NAVIGATE, packed.split("\n")[0], false); },
   }));
+  // The session history as far as it lies within this page: the entry the page was loaded
+  // as, and those its scripts added with `pushState`. Moving between these loads nothing; the
+  // page is told with `popstate`. Anything further away is another page, and the browser's to
+  // load.
+  const entries = [{ url: host(OP.LOCATION), state: null }];
+  let entry = 0;
+  const stateOf = (state) => { try { return clone(state === undefined ? null : state); } catch (e) { throw new DOMException("The state could not be cloned", "DataCloneError"); } };
+  const traverse = (delta) => {
+    const to = entry + delta;
+    if (!delta || to < 0 || to >= entries.length) return false;
+    const from = entries[entry].url, url = entries[to].url;
+    entry = to;
+    host(OP.SET_LOCATION, url, 2);
+    host(OP.HISTORY_GO, delta, true);
+    global.dispatchEvent(new PopStateEvent("popstate", { state: entries[to].state }));
+    if (from !== url && from.split("#")[0] === url.split("#")[0]) global.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: from, newURL: url }));
+    return true;
+  };
   const history = {
-    _state: null, length: 1, scrollRestoration: "auto",
-    get state() { return this._state; },
-    pushState(state, _, url) { this._state = state; if (url !== undefined && url !== null) host(OP.SET_LOCATION, String(url), false); },
-    replaceState(state, _, url) { this._state = state; if (url !== undefined && url !== null) host(OP.SET_LOCATION, String(url), true); },
-    back() {}, forward() {}, go() {},
+    scrollRestoration: "auto",
+    get length() { return entries.length; },
+    get state() { return entries[entry].state; },
+    pushState(state, _, url) {
+      state = stateOf(state);
+      host(OP.SET_LOCATION, url === undefined || url === null ? host(OP.LOCATION) : String(url), false);
+      entries.length = entry + 1;
+      entries.push({ url: host(OP.LOCATION), state });
+      entry++;
+    },
+    replaceState(state, _, url) {
+      state = stateOf(state);
+      host(OP.SET_LOCATION, url === undefined || url === null ? host(OP.LOCATION) : String(url), true);
+      entries[entry] = { url: host(OP.LOCATION), state };
+    },
+    back() { history.go(-1); }, forward() { history.go(1); },
+    // Not at once: the script that asked carries on first, as in a browser.
+    go(delta) {
+      delta = Math.trunc(Number(delta)) || 0;
+      if (!delta) { host(OP.NAVIGATE, host(OP.LOCATION), true); return; }
+      setTimeout(() => { if (!traverse(delta)) host(OP.HISTORY_GO, delta, false); }, 0);
+    },
   };
   const navigator = {
     userAgent: host(OP.USER_AGENT), appName: "Netscape", appVersion: "5.0", product: "Gecko", vendor: "", platform: "Linux",
@@ -2933,6 +2968,8 @@
       script(id) { internal.currentScript = id === null ? null : wrap(id); },
       // A fetch() got its answer.
       fetched(id) { fetched(id); wake(); },
+      // Back or forward through history, if that stays within this page.
+      traverse(delta) { host(OP.EVENT_RESULT, traverse(delta)); wake(); },
       // In a worker: the page sent a message.
       message(data) { global.dispatchEvent(new MessageEvent("message", { data: unpacked(data) })); wake(); },
       // In a page: one of its workers sent a message, or failed.

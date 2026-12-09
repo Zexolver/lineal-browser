@@ -1,0 +1,49 @@
+<!doctype html>
+<html><head><title>history checks</title></head>
+<body>
+<script>
+"use strict";
+// Each check logs one line; the Rust side fails on any line starting with "FAIL". The checks
+// follow the page's moves through its own history, and "DONE" is logged after the last.
+let count = 0;
+const eq = (name, got, want) => {
+  count++;
+  const g = typeof got === "object" && got !== null ? JSON.stringify(got) : String(got), w = typeof want === "object" && want !== null ? JSON.stringify(want) : String(want);
+  if (g !== w) console.log("FAIL " + name + ": got " + g + ", wanted " + w);
+};
+const where = () => location.pathname + location.search + location.hash;
+const start = where(), length = history.length, seen = [];
+addEventListener("popstate", (e) => { seen.push("pop " + JSON.stringify(e.state) + " " + where()); next(); });
+addEventListener("hashchange", (e) => seen.push("hash " + new URL(e.oldURL).hash + " -> " + new URL(e.newURL).hash));
+const state = { n: 1, list: [1, 2] };
+history.pushState(state, "", "/one");
+state.n = 99; // what was pushed is a copy
+history.pushState({ n: 2 }, "", "two?q=1#x");
+history.replaceState({ n: 3 }, "", "#y");
+eq("pushState and replaceState", [where(), history.state, history.length - length, document.baseURI.endsWith("/two?q=1#y")], ["/two?q=1#y", { n: 3 }, 2, true]);
+let refused = "";
+try { history.pushState(null, "", "https://elsewhere.example/"); } catch (e) { refused = e.name || String(e); }
+eq("another site's address is refused", [refused !== "", where()], [true, "/two?q=1#y"]);
+const steps = [
+  () => { eq("back", [seen.pop(), history.state, history.length - length], ["pop {\"n\":1,\"list\":[1,2]} /one", { n: 1, list: [1, 2] }, 2]); history.forward(); },
+  () => { eq("forward", [seen.pop(), history.state], ["pop {\"n\":3} /two?q=1#y", { n: 3 }]); history.go(-2); },
+  () => {
+    eq("go(-2) reaches the entry the page was loaded as", [seen.pop(), history.state], ["pop null " + start, null]);
+    history.pushState(null, "", "/three");
+    eq("a new entry replaces those ahead", [history.length - length, where()], [1, "/three"]);
+    history.pushState({ h: 1 }, "", "/three#a");
+    history.back();
+  },
+  () => {
+    setTimeout(() => {
+      eq("a move between fragments is a hashchange too", seen, ["pop null /three", "hash #a -> "]);
+      // Further back than this page goes: not the page's to do, and nothing happens to it.
+      history.go(-7);
+      setTimeout(() => { eq("out of the page's own entries", [where(), seen.length], ["/three", 2]); console.log("DONE " + count); }, 20);
+    }, 0);
+  },
+];
+const next = () => steps.shift()();
+eq("moves happen later, not at once", [(history.back(), where()), seen.length], ["/two?q=1#y", 0]);
+</script>
+</body></html>

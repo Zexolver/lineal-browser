@@ -43,12 +43,35 @@ struct State {
     next_worker: u64,
     /// Workers waiting for their script to arrive: id, address, whether it is a module.
     worker_scripts: Vec<(u64, Url, bool)>,
+    /// What scripts did to the session history that the browser has yet to take note of.
+    history: Vec<HistoryChange>,
+}
+
+/// Something a page's scripts did to the session history.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HistoryChange {
+    /// `history.pushState`: a new entry, at this address, for the same page.
+    Pushed(Url),
+    /// `history.replaceState`: the current entry is at this address now.
+    Replaced(Url),
+    /// The page moved this many entries, among those it made itself.
+    Moved(isize),
+    /// The page asks to move this many entries, which leads out of it.
+    Go(isize),
 }
 
 /// A page may have this many workers at a time (each is a thread and a JavaScript world).
 const MAX_WORKERS: usize = 16;
 
 impl State {
+    fn note(&mut self, change: HistoryChange) {
+        // Nobody may be taking these (`--dump` has no history): keep only the recent ones.
+        if self.history.len() >= 256 {
+            self.history.drain(..128);
+        }
+        self.history.push(change);
+    }
+
     fn now(&self) -> f64 {
         self.virtual_now.unwrap_or_else(|| self.started.elapsed().as_secs_f64() * 1000.0)
     }
@@ -190,7 +213,12 @@ impl js::Host for PageHost<'_> {
                     if site(&target) != site(&self.state.url) {
                         return Err("history: the new URL must be of the same origin".into());
                     }
-                    self.state.url = target;
+                    self.state.url = target.clone();
+                    match args.get(1) {
+                        Some(Value::Num(_)) => {} // a move: reported with HISTORY_GO
+                        Some(how) if how.truthy() => self.state.note(HistoryChange::Replaced(target)),
+                        _ => self.state.note(HistoryChange::Pushed(target)),
+                    }
                 } else {
                     self.state.navigate = Some((target, args.get(1).is_some_and(Value::truthy)));
                 }
@@ -512,6 +540,12 @@ impl js::Host for PageHost<'_> {
                 self.state.fetcher.set_cookie(&self.state.url, str_arg(args, 0)?);
                 Value::Undefined
             }
+            op::HISTORY_GO => {
+                let delta = args.first().and_then(Value::num).unwrap_or(0.0) as isize;
+                let done = args.get(1).is_some_and(Value::truthy);
+                self.state.note(if done { HistoryChange::Moved(delta) } else { HistoryChange::Go(delta) });
+                Value::Undefined
+            }
             op::IN_WORKER => Value::Bool(false),
             op::WORKER_START => {
                 let url = self.state.url.join(str_arg(args, 0)?).map_err(|_| "The worker's address is not valid")?;
@@ -776,6 +810,7 @@ impl Scripting {
             workers: std::collections::HashMap::new(),
             next_worker: 1,
             worker_scripts: Vec::new(),
+            history: Vec::new(),
         };
         // The runtime's first act is `dom.js`, which already talks to the page.
         let created = js::with_host(&mut PageHost { doc, state: &mut state }, || (engine.create)());
@@ -1038,6 +1073,20 @@ impl Scripting {
         let target = node.map(|n| n.as_u64().to_string()).unwrap_or_else(|| "null".into());
         self.glue(doc, &format!("__lineal.dispatch({target}, {}, {init})", json_string(kind)));
         self.state.event_default
+    }
+
+    /// Back or forward by `delta` entries, if that stays among the entries this page made
+    /// itself with `history.pushState`: the page is told (`popstate`) and nothing is loaded.
+    /// Returns false if it leads out of the page.
+    pub fn traverse(&mut self, doc: &mut BaseDocument, delta: isize) -> bool {
+        self.state.event_default = false;
+        self.glue(doc, &format!("__lineal.traverse({delta})"));
+        self.state.event_default
+    }
+
+    /// What scripts did to the session history since this was last asked.
+    pub fn take_history_changes(&mut self) -> Vec<HistoryChange> {
+        std::mem::take(&mut self.state.history)
     }
 
     /// The usual effect of a user event has happened: scripts hear about what it changed

@@ -305,6 +305,17 @@ impl Page {
         self.script.as_ref().is_some_and(|s| s.navigation_pending())
     }
 
+    /// Moves `delta` entries through history if that stays within this page (see
+    /// [`crate::script::Scripting::traverse`]). False: it doesn't, and nothing happened.
+    pub fn script_traverse(&mut self, delta: isize) -> bool {
+        self.script.as_mut().is_some_and(|s| s.traverse(&mut self.doc, delta))
+    }
+
+    /// What the page's scripts did to the session history (taken, not kept).
+    pub fn take_history_changes(&mut self) -> Vec<crate::script::HistoryChange> {
+        self.script.as_mut().map(|s| s.take_history_changes()).unwrap_or_default()
+    }
+
     /// Where a script asked to go (`location = ...`), and whether that replaces this page in history.
     pub fn take_script_navigation(&mut self) -> Option<(Url, bool)> {
         self.script.as_mut().and_then(|s| s.take_navigation())

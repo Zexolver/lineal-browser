@@ -97,8 +97,14 @@ host_ops! {
     ROOT = 8,
     /// `(url, replace)`: go to another page.
     NAVIGATE = 9,
-    /// `(url, replace)`: change the address without loading (`history.pushState`).
+    /// `(url, how)`: change the address without loading. `how` false: as a new history entry
+    /// (`history.pushState`); true: in place of the current one (`replaceState`); 2: the page
+    /// moved to an entry it already has (`history.back()` within the page).
     SET_LOCATION = 10,
+    /// `(delta, done)`: a move through history by `delta` entries. `done` true: the page did it
+    /// itself (it only went between its own `pushState` entries); false: it leads out of the
+    /// page, and is the browser's to do.
+    HISTORY_GO = 14,
 
     /// `(id) -> "1:h:div" | "3" | "8" | "9" | null`: node type, and for elements namespace + name.
     NODE_INFO = 20,
