@@ -546,9 +546,13 @@ impl js::Host for PageHost<'_> {
                 self.state.fetcher.set_cookie(&self.state.url, str_arg(args, 0)?);
                 Value::Undefined
             }
-            op::STORAGE_ITEMS..=op::STORAGE_CLEAR => {
+            op::STORAGE_ITEMS..=op::STORAGE_CLEAR | op::IDB_LOAD..=op::IDB_NAMES => {
                 let Some(storage) = self.state.fetcher.storage() else {
-                    return Ok(if op == op::STORAGE_ITEMS { Value::Str("[]".into()) } else { Value::Undefined });
+                    return Ok(match op {
+                        op::STORAGE_ITEMS | op::IDB_NAMES => Value::Str("[]".into()),
+                        op::IDB_LOAD => Value::Null,
+                        _ => Value::Undefined,
+                    });
                 };
                 let origin = self.state.url.origin().ascii_serialization();
                 match op {
@@ -563,6 +567,15 @@ impl js::Host for PageHost<'_> {
                         storage.remove(&origin, str_arg(args, 0)?);
                         Value::Undefined
                     }
+                    op::IDB_LOAD => storage.database(&origin, str_arg(args, 0)?).map_or(Value::Null, Value::Str),
+                    op::IDB_SAVE => {
+                        let text = args.get(1).and_then(Value::str).map(str::to_owned);
+                        storage.set_database(&origin, str_arg(args, 0)?, text)?;
+                        Value::Undefined
+                    }
+                    op::IDB_NAMES => Value::Str(
+                        serde_json::to_string(&storage.database_names(&origin)).unwrap_or_else(|_| "[]".into()),
+                    ),
                     _ => {
                         storage.clear(&origin);
                         Value::Undefined

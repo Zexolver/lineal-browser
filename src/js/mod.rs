@@ -189,6 +189,12 @@ host_ops! {
     /// `(key)`
     STORAGE_REMOVE = 17,
     STORAGE_CLEAR = 18,
+    /// `(name) -> text | null`: an IndexedDB database of the page's site, as idb.js wrote it.
+    IDB_LOAD = 120,
+    /// `(name, text | null)`: keeps (or forgets) one.
+    IDB_SAVE = 121,
+    /// `() -> "[name, ...]"`
+    IDB_NAMES = 122,
 
     /// `(url, source | null, is module) -> id`: starts a worker. With no source, the script at
     /// `url` is fetched. `__lineal.workerEvent(id, kind, data)` is called with what it says.
@@ -610,6 +616,19 @@ pub fn contain<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     IN_ENGINE.set(was);
     result.map_err(|_| LAST_PANIC.take().unwrap_or_else(|| "panic".into()))
+}
+
+#[cfg(test)]
+mod table_tests {
+    #[test]
+    fn host_calls_have_numbers_of_their_own() {
+        let mut seen = std::collections::HashMap::new();
+        for (name, n) in super::OP_TABLE {
+            if let Some(other) = seen.insert(n, name) {
+                panic!("{name} and {other} are both host call {n}");
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "js-quickjs"))]

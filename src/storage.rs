@@ -1,6 +1,8 @@
-//! `localStorage`, kept per site in each container: one small JSON file per origin in the
-//! container's `storage` folder, written the same way (and as often) as the cookie jar. In
-//! private mode, and for pages without a real origin (`file:`, `data:`), it stays in memory.
+//! What sites keep, per site in each container, in the container's `storage` folder:
+//! `localStorage` (one small JSON file per origin) and IndexedDB databases (one file each,
+//! `idb-<origin>-<name>.json`: a line saying whose it is, then the database as `idb.js` writes
+//! it). Files are written the same way (and as often) as the cookie jar. In private mode, and
+//! for pages without a real origin (`file:`, `data:`), all of it stays in memory.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -27,19 +29,35 @@ impl Site {
     }
 }
 
+/// All IndexedDB databases of one site may take this much.
+const DATABASE_QUOTA: usize = 200 * 1024 * 1024;
+
+/// An IndexedDB database as text, once read or written (`None`: there is none).
+struct Database {
+    text: Option<String>,
+    dirty: bool,
+}
+
 pub struct WebStorage {
     /// `None`: nothing is written.
     dir: Option<PathBuf>,
     sites: Mutex<HashMap<String, Site>>,
+    /// (origin, database name) -> what is known of it.
+    databases: Mutex<HashMap<(String, String), Database>>,
+}
+
+fn short_hash(text: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    digest.as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl WebStorage {
     pub fn memory() -> WebStorage {
-        WebStorage { dir: None, sites: Mutex::new(HashMap::new()) }
+        WebStorage { dir: None, sites: Mutex::new(HashMap::new()), databases: Mutex::new(HashMap::new()) }
     }
 
     pub fn open(dir: PathBuf) -> WebStorage {
-        WebStorage { dir: Some(dir), sites: Mutex::new(HashMap::new()) }
+        WebStorage { dir: Some(dir), sites: Mutex::new(HashMap::new()), databases: Mutex::new(HashMap::new()) }
     }
 
     /// The file for an origin; `None` if it isn't kept on disk.
@@ -105,12 +123,82 @@ impl WebStorage {
         });
     }
 
+    fn database_file(&self, origin: &str, name: &str) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        (origin != "null").then(|| dir.join(format!("idb-{}-{}.json", short_hash(origin), short_hash(name))))
+    }
+
+    /// An IndexedDB database as `idb.js` wrote it, if there is one.
+    pub fn database(&self, origin: &str, name: &str) -> Option<String> {
+        let mut databases = self.databases.lock().unwrap();
+        let key = (origin.to_owned(), name.to_owned());
+        if !databases.contains_key(&key) {
+            let text =
+                self.database_file(origin, name).and_then(|path| std::fs::read_to_string(path).ok()).and_then(|file| {
+                    let (head, body) = file.split_once('\n')?;
+                    let head: serde_json::Value = serde_json::from_str(head).ok()?;
+                    (head["origin"] == origin && head["name"] == name).then(|| body.to_owned())
+                });
+            databases.insert(key.clone(), Database { text, dirty: false });
+        }
+        databases[&key].text.clone()
+    }
+
+    /// Keeps (or with `None`, forgets) an IndexedDB database.
+    pub fn set_database(&self, origin: &str, name: &str, text: Option<String>) -> Result<(), String> {
+        let mut databases = self.databases.lock().unwrap();
+        let others: usize = databases
+            .iter()
+            .filter(|((o, n), _)| o == origin && n != name)
+            .filter_map(|(_, d)| d.text.as_ref().map(String::len))
+            .sum();
+        if others + text.as_ref().map_or(0, String::len) > DATABASE_QUOTA {
+            return Err(format!("This site's databases are full ({} MiB)", DATABASE_QUOTA / 1024 / 1024));
+        }
+        databases.insert((origin.to_owned(), name.to_owned()), Database { text, dirty: true });
+        Ok(())
+    }
+
+    /// The names of the site's IndexedDB databases.
+    pub fn database_names(&self, origin: &str) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(dir) = self.dir.as_ref().filter(|_| origin != "null") {
+            let prefix = format!("idb-{}-", short_hash(origin));
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                if !file.starts_with(&prefix) || !file.ends_with(".json") {
+                    continue;
+                }
+                // Only the first line, which says whose it is.
+                use std::io::BufRead;
+                let mut head = String::new();
+                let read = std::fs::File::open(entry.path()).map(|f| std::io::BufReader::new(f).read_line(&mut head));
+                if let (Ok(Ok(_)), Ok(head)) = (read, serde_json::from_str::<serde_json::Value>(&head))
+                    && head["origin"] == origin
+                    && let Some(name) = head["name"].as_str()
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        for ((o, name), database) in self.databases.lock().unwrap().iter() {
+            if o == origin {
+                names.retain(|n| n != name);
+                if database.text.is_some() {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
     /// Writes what changed since the last save. Each file is replaced whole (written aside, then
     /// renamed), so a crash never leaves half of one; a site with nothing left loses its file.
     pub fn save(&self) -> std::io::Result<()> {
         let Some(dir) = &self.dir else { return Ok(()) };
+        let mut result = self.save_databases(dir);
         let mut sites = self.sites.lock().unwrap();
-        let mut result = Ok(());
         for (origin, site) in sites.iter_mut().filter(|(_, s)| s.dirty) {
             let Some(path) = self.file(origin) else {
                 site.dirty = false;
@@ -141,6 +229,41 @@ impl WebStorage {
     }
 }
 
+impl WebStorage {
+    fn save_databases(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        let mut databases = self.databases.lock().unwrap();
+        let mut result = Ok(());
+        for ((origin, name), database) in databases.iter_mut().filter(|(_, d)| d.dirty) {
+            let Some(path) = self.database_file(origin, name) else {
+                database.dirty = false;
+                continue;
+            };
+            let written = (|| match &database.text {
+                None => match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(()),
+                },
+                Some(text) => {
+                    crate::profile::create_private_dir(dir)?;
+                    let tmp = path.with_extension("json.tmp");
+                    let mut file = std::io::BufWriter::new(crate::profile::create_private_file(&tmp)?);
+                    let head = serde_json::json!({ "origin": origin, "name": name });
+                    writeln!(file, "{head}")?;
+                    file.write_all(text.as_bytes())?;
+                    file.flush()?;
+                    drop(file);
+                    std::fs::rename(&tmp, &path)
+                }
+            })();
+            match written {
+                Ok(()) => database.dirty = false,
+                Err(e) => result = Err(e),
+            }
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +287,26 @@ mod tests {
         again.clear("https://b.example");
         again.save().unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "a site with nothing left has no file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn databases_kept_listed_and_forgotten() {
+        let dir = std::env::temp_dir().join(format!("lineal-test-idb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = WebStorage::open(dir.clone());
+        store.set_database("https://a.example", "app", Some("{\"v\":1}\nsecond line".into())).unwrap();
+        store.set_database("https://a.example", "cache", Some("x".into())).unwrap();
+        store.set_database("https://b.example", "app", Some("other".into())).unwrap();
+        store.save().unwrap();
+        let again = WebStorage::open(dir.clone());
+        assert_eq!(again.database("https://a.example", "app").as_deref(), Some("{\"v\":1}\nsecond line"));
+        assert_eq!(again.database_names("https://a.example"), ["app", "cache"]);
+        again.set_database("https://a.example", "cache", None).unwrap();
+        assert_eq!(again.database_names("https://a.example"), ["app"]);
+        again.save().unwrap();
+        assert_eq!(WebStorage::open(dir.clone()).database_names("https://a.example"), ["app"]);
+        assert_eq!(again.database("https://a.example", "missing"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

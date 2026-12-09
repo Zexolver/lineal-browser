@@ -1,6 +1,7 @@
-// IndexedDB, written over what dom.js hands it (`__idbLib`). Databases live in memory here;
-// `lib.persist` (if there is one) is told after each transaction that changed a database, and
-// `lib.restore` gives back what was kept.
+// IndexedDB, written over what dom.js hands it (`__idbLib`). Databases live in memory here.
+// Where the page can keep them (`lib.save`, `lib.load`, `lib.names`), a database that a
+// transaction changed is handed over as a plain object soon after (at most once a second), and
+// one not yet seen is read back from there.
 //
 // Requests run one after another, each in a task of its own (a zero-delay timer), so that the
 // promise reactions of the one before (which is how libraries wait for them) have run and may
@@ -140,14 +141,51 @@
   };
 
   const databases = new Map(); // name -> { name, version, stores: Map }
+  // As kept: plain data, with no index entries (they are rebuilt from the records).
+  const toPlain = (data) => ({
+    name: data.name, version: data.version,
+    stores: Array.from(data.stores.values(), (s) => ({
+      name: s.name, keyPath: s.keyPath, autoIncrement: s.autoIncrement, current: s.current,
+      records: s.records.map((r) => [r.key, r.value]),
+      indexes: Array.from(s.indexes.values(), (ix) => ({ name: ix.name, keyPath: ix.keyPath, unique: ix.unique, multiEntry: ix.multiEntry })),
+    })),
+  });
+  const fromPlain = (plain) => {
+    const data = { name: plain.name, version: plain.version, stores: new Map() };
+    for (const s of plain.stores) {
+      const store = makeStore(s.name, s.keyPath, s.autoIncrement);
+      store.current = s.current;
+      store.records = s.records.map(([key, value]) => ({ key, value }));
+      for (const ix of s.indexes) {
+        const index = Object.assign({}, ix, { entries: [] });
+        for (const r of store.records) { try { addToIndex(index, r.key, r.value); } catch (e) { /* kept as it was */ } }
+        store.indexes.set(index.name, index);
+      }
+      data.stores.set(s.name, store);
+    }
+    return data;
+  };
   const restored = new Set();
   const database = (name) => {
-    if (!databases.has(name) && !restored.has(name) && lib.restore) {
+    if (!databases.has(name) && !restored.has(name) && lib.load) {
       restored.add(name);
-      const kept = lib.restore(name);
-      if (kept) databases.set(name, kept);
+      let kept = null;
+      try { kept = lib.load(name); } catch (e) { /* unreadable: start over */ }
+      if (kept) databases.set(name, fromPlain(kept));
     }
     return databases.get(name);
+  };
+  // Databases changed since they were last handed over (null: deleted).
+  const unsaved = new Map();
+  let saving = 0;
+  const persist = (name, data) => {
+    if (!lib.save) return;
+    unsaved.set(name, data);
+    if (!saving) saving = setTimeout(() => {
+      saving = 0;
+      for (const [n, d] of unsaved) { try { lib.save(n, d && toPlain(d)); } catch (e) { console.warn("IndexedDB: " + n + " could not be kept: " + e.message); } }
+      unsaved.clear();
+    }, 1000);
   };
 
   // ---- requests and transactions -----------------------------------------------------------------
@@ -221,7 +259,7 @@
     _commit() {
       this._state = "finished";
       for (const [name, store] of this._copies) this.db._data.stores.set(name, store);
-      if (this._changed && lib.persist) lib.persist(this.db.name, this.db._data);
+      if (this._changed) persist(this.db.name, this.db._data);
       this.dispatchEvent(new Event("complete"));
       this.db._finished(this);
     }
@@ -517,7 +555,8 @@
         const data = database(name);
         for (const other of openConnections) if (other.name === name) { other.dispatchEvent(new IDBVersionChangeEvent("versionchange", { oldVersion: data ? data.version : 0, newVersion: null })); }
         databases.delete(name);
-        if (lib.persist) lib.persist(name, null);
+        restored.add(name);
+        persist(name, null);
         request.readyState = "done"; request._result = undefined;
         request.dispatchEvent(new IDBVersionChangeEvent("success", { oldVersion: data ? data.version : 0, newVersion: null }));
       });

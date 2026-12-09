@@ -3284,5 +3284,11 @@
     },
   });
   // What idb.js (IndexedDB, evaluated next) builds on.
-  global.__idbLib = { clone, define, handlerProps };
+  global.__idbLib = inWorker ? { clone, define, handlerProps } : {
+    clone, define, handlerProps,
+    // Databases kept by Rust per site and container, as text.
+    save(name, plain) { host(OP.IDB_SAVE, name, plain === null ? null : packed(plain)); },
+    load(name) { const text = host(OP.IDB_LOAD, name); return text === null ? null : unpacked(text); },
+    names() { return JSON.parse(host(OP.IDB_NAMES)); },
+  };
 })(globalThis);
