@@ -57,20 +57,51 @@ pub struct Loading {
 }
 
 /// Screen columns of the toolbar's clickable parts (set by the UI when drawing).
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct Toolbar {
     pub row: u16,
     pub back: (u16, u16),
     pub forward: (u16, u16),
     pub reload: (u16, u16),
     pub address: (u16, u16),
+    /// The tab strip: its row, each tab's columns and its close button's column, and "+".
+    pub tab_row: u16,
+    pub tabs: Vec<(u16, u16, u16)>,
+    pub new_tab: u16,
+}
+
+/// What one tab holds. The tab on screen keeps its state in `App` itself (most of the browser
+/// only ever deals with that one); the others are parked here and swapped in when needed.
+#[derive(Default)]
+struct TabState {
+    page: Option<Page>,
+    url: Option<Url>,
+    title: String,
+    history: Vec<Entry>,
+    index: usize,
+    loading: Option<Loading>,
+    generation: u64,
+    hover: Option<Url>,
+}
+
+/// A tab as the tab strip shows it.
+pub struct TabInfo {
+    pub title: String,
+    pub loading: Option<Instant>,
+    pub current: bool,
 }
 
 pub struct App {
     client: crate::net::Http,
     tx: UnboundedSender<Msg>,
     engine: Engine,
+    /// The current load's number (an answer for an older one is dropped).
     generation: u64,
+    /// Load numbers are unique across tabs: an answer finds its tab by them.
+    next_generation: u64,
+    /// One slot per tab; the slot of the tab on screen is empty (its state is in `App`).
+    tabs: Vec<Option<TabState>>,
+    current: usize,
     pub page: Option<Page>,
     /// The URL shown in the address bar.
     pub url: Url,
@@ -106,6 +137,9 @@ impl App {
             tx,
             engine,
             generation: 0,
+            next_generation: 1,
+            tabs: vec![None],
+            current: 0,
             page: None,
             url: Url::parse("about:blank").unwrap(),
             title: String::new(),
@@ -213,7 +247,7 @@ impl App {
             return;
         }
         self.cancel();
-        self.generation += 1;
+        self.generation = self.fresh_generation();
         let (generation, tx, client, r) = (self.generation, self.tx.clone(), self.client.clone(), req.clone());
         let task = tokio::spawn(async move {
             let result = net::fetch(&client, &r).await;
@@ -231,11 +265,141 @@ impl App {
                 self.url = e.req.url.clone();
             }
         }
-        self.generation += 1;
+        self.generation = self.fresh_generation();
+    }
+
+    fn fresh_generation(&mut self) -> u64 {
+        self.next_generation += 1;
+        self.next_generation
+    }
+
+    // ---- tabs -----------------------------------------------------------------------------
+
+    /// The tab on screen's state, taken out of `App` (which is left like a fresh tab).
+    fn take_state(&mut self) -> TabState {
+        TabState {
+            page: self.page.take(),
+            url: Some(std::mem::replace(&mut self.url, Url::parse("about:blank").expect("static URL"))),
+            title: std::mem::take(&mut self.title),
+            history: std::mem::take(&mut self.history),
+            index: std::mem::take(&mut self.index),
+            loading: self.loading.take(),
+            generation: self.generation,
+            hover: self.hover.take(),
+        }
+    }
+
+    fn put_state(&mut self, state: TabState) {
+        self.page = state.page;
+        self.url = state.url.unwrap_or_else(|| Url::parse("about:blank").expect("static URL"));
+        self.title = state.title;
+        self.history = state.history;
+        self.index = state.index;
+        self.loading = state.loading;
+        self.generation = state.generation;
+        self.hover = state.hover;
+        self.grid = None;
+        self.dirty = true;
+    }
+
+    /// Runs `f` with tab `i` swapped in as if it were on screen, then puts things back.
+    fn with_tab<R>(&mut self, i: usize, f: impl FnOnce(&mut App) -> R) -> R {
+        if i == self.current {
+            return f(self);
+        }
+        let parked = self.tabs[i].take().unwrap_or_default();
+        let shown = self.take_state();
+        self.put_state(parked);
+        let result = f(self);
+        let parked = self.take_state();
+        self.put_state(shown);
+        self.tabs[i] = Some(parked);
+        result
+    }
+
+    pub fn tabs(&self) -> Vec<TabInfo> {
+        (0..self.tabs.len())
+            .map(|i| match self.tabs[i].as_ref() {
+                Some(t) => {
+                    TabInfo { title: t.title.clone(), loading: t.loading.as_ref().map(|l| l.since), current: false }
+                }
+                None => TabInfo {
+                    title: self.title.clone(),
+                    loading: self.loading.as_ref().map(|l| l.since),
+                    current: true,
+                },
+            })
+            .collect()
+    }
+
+    pub fn switch_tab(&mut self, i: usize) {
+        if i == self.current || i >= self.tabs.len() {
+            return;
+        }
+        let shown = self.take_state();
+        self.tabs[self.current] = Some(shown);
+        let next = self.tabs[i].take().unwrap_or_default();
+        self.put_state(next);
+        self.current = i;
+        self.mode = Mode::Normal;
+        let (_, _, cols, rows) = self.viewport;
+        if let Some(p) = &mut self.page {
+            p.resize(cols, rows);
+        }
+    }
+
+    /// Opens `req` in a new tab, on screen or behind the current one.
+    pub fn new_tab(&mut self, req: Request, show: bool) {
+        self.tabs.insert(self.current + 1, Some(TabState::default()));
+        let at = self.current + 1;
+        if show {
+            self.switch_tab(at);
+            self.navigate(req);
+        } else {
+            self.with_tab(at, |app| app.navigate(req));
+        }
+    }
+
+    /// Closes tab `i`; closing the last one quits, as closing a browser's last tab does.
+    pub fn close_tab(&mut self, i: usize) {
+        if self.tabs.len() <= 1 {
+            self.quit = true;
+            return;
+        }
+        if i == self.current {
+            let next = if i + 1 < self.tabs.len() { i + 1 } else { i - 1 };
+            self.switch_tab(next);
+        }
+        if let Some(Some(state)) = self.tabs.get_mut(i).map(Option::take)
+            && let Some(l) = state.loading
+        {
+            l.task.abort();
+        }
+        self.tabs.remove(i);
+        if self.current > i {
+            self.current -= 1;
+        }
+    }
+
+    /// The tab whose page (by Blitz document or by Lineal page id) this is.
+    fn tab_of(&self, matches: impl Fn(&Page) -> bool) -> Option<usize> {
+        (0..self.tabs.len()).find(|&i| match &self.tabs[i] {
+            Some(t) => t.page.as_ref().is_some_and(&matches),
+            None => self.page.as_ref().is_some_and(&matches),
+        })
     }
 
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
+            Msg::Loaded { generation, .. }
+                if generation != self.generation && self.tabs.iter().flatten().any(|t| t.generation == generation) =>
+            {
+                // A load for a tab that isn't on screen.
+                let i = (0..self.tabs.len())
+                    .find(|&i| self.tabs[i].as_ref().is_some_and(|t| t.generation == generation))
+                    .expect("found just above");
+                self.with_tab(i, |app| app.on_msg(msg));
+            }
             Msg::Loaded { generation, mut req, push, scroll, result } => {
                 if generation != self.generation {
                     return;
@@ -259,8 +423,10 @@ impl App {
                 }
             }
             Msg::Navigate(options) => {
+                // The page that asked (a link, a form) may be in a tab that isn't on screen.
+                let tab = self.tab_of(|p| p.doc_id() == options.source_document).unwrap_or(self.current);
                 let req = request_from(options);
-                self.navigate(req);
+                self.with_tab(tab, |app| app.navigate(req));
             }
             Msg::Redraw => {
                 self.engine.redraw_seen();
@@ -268,9 +434,13 @@ impl App {
             }
             Msg::Script { page, event } => {
                 // (An answer for a page that has been left behind is dropped.)
-                if let Some(current) = self.page.as_mut().filter(|p| p.id() == page) {
-                    current.script_event(event);
-                    self.after_scripts();
+                if let Some(tab) = self.tab_of(|p| p.id() == page) {
+                    self.with_tab(tab, |app| {
+                        if let Some(p) = &mut app.page {
+                            p.script_event(event);
+                        }
+                        app.after_scripts();
+                    });
                 }
             }
         }
@@ -319,13 +489,26 @@ impl App {
         self.after_scripts();
     }
 
-    /// How long until the page's scripts want to run again (their timers).
+    /// How long until any tab's scripts want to run again (their timers): tabs that aren't on
+    /// screen keep running (a chat keeps its connection alive).
     pub fn script_wake(&self) -> Option<std::time::Duration> {
-        self.page.as_ref().and_then(|p| p.script_wake())
+        let shown = self.page.as_ref().and_then(|p| p.script_wake());
+        self.tabs.iter().flatten().filter_map(|t| t.page.as_ref()?.script_wake()).chain(shown).min()
     }
 
-    /// Runs the page's timers that are due. Returns whether the browser chrome changed.
+    /// Runs the timers that are due, in every tab. Returns whether the browser chrome changed.
     pub fn run_scripts(&mut self) -> bool {
+        for i in 0..self.tabs.len() {
+            let due = self.tabs[i].as_ref().and_then(|t| t.page.as_ref()?.script_wake()).is_some_and(|w| w.is_zero());
+            if due {
+                self.with_tab(i, |app| {
+                    if let Some(p) = &mut app.page {
+                        p.tick_scripts();
+                    }
+                    app.after_scripts();
+                });
+            }
+        }
         let Some(page) = &mut self.page else { return false };
         page.tick_scripts();
         self.after_scripts()
@@ -511,6 +694,18 @@ impl App {
                     self.dirty = true;
                 }
             }
+            MouseEventKind::Down(MouseButton::Left) if m.row == self.toolbar.tab_row && cell.is_none() => {
+                let t = self.toolbar.clone();
+                if let Some(i) = t.tabs.iter().position(|&(a, b, _)| m.column >= a && m.column < b) {
+                    if m.column == t.tabs[i].2 {
+                        self.close_tab(i);
+                    } else {
+                        self.switch_tab(i);
+                    }
+                } else if m.column == t.new_tab {
+                    self.new_tab(Request::get(Url::parse("about:home").expect("static URL")), true);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some((c, r)) = cell {
                     self.mode = Mode::Normal;
@@ -520,7 +715,7 @@ impl App {
                     }
                     return;
                 }
-                let t = self.toolbar;
+                let t = self.toolbar.clone();
                 let inside = |(a, b): (u16, u16)| m.column >= a && m.column < b;
                 if m.row == t.row {
                     if inside(t.back) {
@@ -539,9 +734,13 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Middle) => {
-                // No tabs yet: middle-click just opens the link here.
+                // As in Firefox: a link opens in a new tab behind this one; a tab closes.
                 if let Some(url) = cell.and_then(|(c, r)| self.page.as_ref()?.link_at(c, r)) {
-                    self.navigate(Request::get(url));
+                    self.new_tab(Request::get(url), false);
+                } else if m.row == self.toolbar.tab_row
+                    && let Some(i) = self.toolbar.tabs.iter().position(|&(a, b, _)| m.column >= a && m.column < b)
+                {
+                    self.close_tab(i);
                 }
             }
             _ => {}
@@ -563,7 +762,18 @@ impl App {
             KeyCode::Right if alt => return self.go(1),
             KeyCode::F(1) => return self.navigate(Request::get(Url::parse("about:help").unwrap())),
             KeyCode::Char('f') if ctrl => return self.message("Find in page is coming in a later build"),
-            KeyCode::Char('t') if ctrl => return self.message("Tabs are coming in a later build"),
+            KeyCode::Char('t') if ctrl => {
+                self.new_tab(Request::get(Url::parse("about:home").expect("static URL")), true);
+                return self.edit_address();
+            }
+            KeyCode::Char('w') if ctrl => return self.close_tab(self.current),
+            KeyCode::PageDown if ctrl => return self.switch_tab((self.current + 1) % self.tabs.len()),
+            KeyCode::PageUp if ctrl => return self.switch_tab((self.current + self.tabs.len() - 1) % self.tabs.len()),
+            KeyCode::Char(c @ '1'..='9') if alt => {
+                let n = c as usize - '1' as usize;
+                // Alt+9 is the last tab, as in Firefox.
+                return self.switch_tab(if c == '9' { self.tabs.len() - 1 } else { n });
+            }
             _ => {}
         }
         if let Mode::Address(editor) = &mut self.mode {
@@ -762,5 +972,47 @@ mod tests {
         assert_eq!(r("rust tui"), "https://lite.duckduckgo.com/lite/?q=rust+tui");
         assert_eq!(r("ratatui"), "https://lite.duckduckgo.com/lite/?q=ratatui");
         assert_eq!(r(""), "about:home");
+    }
+
+    /// Tabs keep their own address and history, background loads land in their own tab, and
+    /// closing tabs moves to a neighbour (and the last one quits).
+    #[tokio::test(flavor = "current_thread")]
+    async fn tabs_keep_their_own_pages() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = crate::net::client(
+            crate::profile::Profile::ephemeral().cookie_jar("default").unwrap(),
+            std::sync::Arc::new(crate::cache::HttpCache::disabled()),
+            std::sync::Arc::new(crate::blocker::Blocker::disabled()),
+        )
+        .unwrap();
+        let mut app = App::new(client, tx, pages::DEFAULT_SEARCH.to_owned(), None);
+        let go = |s: &str| Request::get(Url::parse(s).unwrap());
+        app.navigate(go("about:home"));
+        app.on_msg(rx.recv().await.unwrap());
+        assert_eq!(app.url.as_str(), "about:home");
+
+        // A background tab loads without taking the screen.
+        app.new_tab(go("about:blank"), false);
+        app.on_msg(rx.recv().await.unwrap());
+        assert_eq!(app.url.as_str(), "about:home", "the shown tab stays");
+        assert_eq!(app.current, 0);
+        assert_eq!(app.tabs().len(), 2);
+        assert!(app.tabs()[0].current && !app.tabs()[1].current);
+
+        app.switch_tab(1);
+        assert_eq!(app.url.as_str(), "about:blank");
+        assert_eq!(app.history.len(), 1, "the new tab has its own history");
+        assert!(app.page.is_some());
+        app.switch_tab(0);
+        assert_eq!(app.url.as_str(), "about:home");
+
+        // Closing the shown tab shows its neighbour; closing the last one quits.
+        app.close_tab(0);
+        assert_eq!(app.tabs().len(), 1);
+        assert_eq!(app.current, 0);
+        assert_eq!(app.url.as_str(), "about:blank");
+        assert!(!app.quit);
+        app.close_tab(0);
+        assert!(app.quit);
     }
 }

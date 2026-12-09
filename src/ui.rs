@@ -110,20 +110,38 @@ fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: usize, st: Style) -> usiz
     s.width()
 }
 
-fn draw_tabs(buf: &mut Buffer, app: &App, area: Rect) {
+/// The tab strip: every tab (the one on screen lit), each with its close button, then "+".
+/// Where they are goes into `app.toolbar` for clicks.
+fn draw_tabs(buf: &mut Buffer, app: &mut App, area: Rect) {
     fill(buf, area, TABSTRIP_BG);
-    let tab_w = (area.width as usize).clamp(12, 34).min(area.width as usize - 4);
-    let tab = Rect { x: area.x + 1, width: tab_w as u16, ..area };
-    fill(buf, tab, TAB_BG);
-    let icon = match &app.loading {
-        Some(l) => SPINNER[(l.since.elapsed().as_millis() / 100) as usize % SPINNER.len()],
-        None => "◆",
-    };
-    let title = if app.title.is_empty() { "New Tab" } else { &app.title };
-    buf.set_string(tab.x + 1, tab.y, icon, style(if app.loading.is_some() { ACCENT } else { DIM }, TAB_BG));
-    put(buf, tab.x + 3, tab.y, title, tab_w.saturating_sub(6), style(TEXT, TAB_BG));
-    buf.set_string(tab.right() - 2, tab.y, "×", style(DIM, TAB_BG));
-    buf.set_string(tab.right() + 1, tab.y, "+", style(DIM, TABSTRIP_BG));
+    let tabs = app.tabs();
+    // Tabs share the strip (as wide as 34 each, at least 8), leaving room for "+".
+    let room = (area.width as usize).saturating_sub(4);
+    let tab_w = (room / tabs.len().max(1)).clamp(8, 34);
+    let mut spots = Vec::new();
+    let mut x = area.x + 1;
+    for tab in &tabs {
+        if (x - area.x) as usize + tab_w > room + 1 {
+            break; // (more tabs than fit: the rest are reached with the keyboard)
+        }
+        let rect = Rect { x, width: tab_w as u16, ..area };
+        let bg = if tab.current { TAB_BG } else { TABSTRIP_BG };
+        fill(buf, rect, bg);
+        let icon = match tab.loading {
+            Some(since) => SPINNER[(since.elapsed().as_millis() / 100) as usize % SPINNER.len()],
+            None => "◆",
+        };
+        let title = if tab.title.is_empty() { "New Tab" } else { &tab.title };
+        buf.set_string(rect.x + 1, rect.y, icon, style(if tab.loading.is_some() { ACCENT } else { DIM }, bg));
+        put(buf, rect.x + 3, rect.y, title, tab_w.saturating_sub(6), style(if tab.current { TEXT } else { DIM }, bg));
+        buf.set_string(rect.right() - 2, rect.y, "×", style(DIM, bg));
+        spots.push((rect.x, rect.right(), rect.right() - 2));
+        x = rect.right() + 1;
+    }
+    buf.set_string(x, area.y, "+", style(DIM, TABSTRIP_BG));
+    app.toolbar.tab_row = area.y;
+    app.toolbar.tabs = spots;
+    app.toolbar.new_tab = x;
 }
 
 /// Draws back/forward/reload and the address field. Returns where the text cursor goes when editing.
@@ -141,6 +159,7 @@ fn draw_toolbar(buf: &mut Buffer, app: &mut App, area: Rect) -> Option<Position>
         forward: (area.x + 3, area.x + 6),
         reload: (area.x + 6, area.x + 9),
         address: (field.x, field.right()),
+        ..std::mem::take(&mut app.toolbar)
     };
     let editing = matches!(app.mode, Mode::Address(_));
     let bg = if editing { FIELD_FOCUS_BG } else { FIELD_BG };

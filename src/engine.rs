@@ -250,6 +250,11 @@ pub struct Page {
 
 impl Page {
     /// This page's number (see [`Msg::Script`]).
+    /// Blitz's id for the page's document (what navigation requests name as their source).
+    pub fn doc_id(&self) -> usize {
+        self.doc.id()
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
