@@ -669,18 +669,32 @@ impl Canvas<'_> {
     fn dominant(&self, x0: usize, y0: f64, x1: usize, y1: f64) -> [u8; 3] {
         let y0 = (y0.max(0.0) as usize).min(self.height.saturating_sub(1));
         let y1 = (y1.ceil().max(0.0) as usize).clamp(y0 + 1, self.height.max(1));
-        let mut counts: Vec<([u8; 3], u32)> = Vec::new();
-        for y in y0..y1 {
-            for p in &self.pixels[y * self.width + x0..y * self.width + x1] {
-                let white = 255 - p.a as u16;
-                let c = [(p.r as u16 + white) as u8, (p.g as u16 + white) as u8, (p.b as u16 + white) as u8];
-                match counts.iter_mut().find(|(k, _)| *k == c) {
-                    Some((_, n)) => *n += 1,
-                    None => counts.push((c, 1)),
+        let over_white = |p: &peniko::color::PremulRgba8| {
+            let white = 255 - p.a as u16;
+            [(p.r as u16 + white) as u8, (p.g as u16 + white) as u8, (p.b as u16 + white) as u8]
+        };
+        let rows = || (y0..y1).flat_map(|y| &self.pixels[y * self.width + x0..y * self.width + x1]);
+        // Most of a page is flat colour: one colour all over needs no counting.
+        let Some(first) = rows().next() else { return [255; 3] };
+        if rows().all(|p| p == first) {
+            return over_white(first);
+        }
+        // (A few colours at most in a cell's half: counted on the stack.)
+        const ROOM: usize = 16;
+        let mut counts = [([0u8; 3], 0u32); ROOM];
+        let mut used = 0;
+        for p in rows() {
+            let c = over_white(p);
+            match counts[..used].iter_mut().find(|(k, _)| *k == c) {
+                Some((_, n)) => *n += 1,
+                None if used < ROOM => {
+                    counts[used] = (c, 1);
+                    used += 1;
                 }
+                None => {}
             }
         }
-        counts.iter().max_by_key(|(_, n)| *n).map_or([255; 3], |(c, _)| *c)
+        counts[..used].iter().max_by_key(|(_, n)| *n).map_or([255; 3], |(c, _)| *c)
     }
 
     fn avg(&self, x0: usize, y0: f64, x1: usize, y1: f64) -> [u8; 3] {
