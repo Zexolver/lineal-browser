@@ -67,7 +67,18 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
 async fn open(connect: &Connect) -> Result<(tokio_tungstenite::WebSocketStream<Box<dyn Stream>>, String), String> {
     let host = connect.url.host_str().ok_or("the address has no host")?.to_owned();
     let port = connect.url.port_or_known_default().ok_or("the address has no port")?;
-    let mut request = connect.url.as_str().into_client_request().map_err(|e| e.to_string())?;
+    // Read-only: frames must be readable to be checked (see `connecting_only`), so a gateway
+    // is asked not to compress them (the page, finding its compressed stream unreadable, falls
+    // back to plain frames itself).
+    let mut url = connect.url.clone();
+    if crate::read_only() && url.query_pairs().any(|(k, _)| k == "compress") {
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.to_string(), if k == "compress" { "none".to_owned() } else { v.to_string() }))
+            .collect();
+        url.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    let mut request = url.as_str().into_client_request().map_err(|e| e.to_string())?;
     let headers = request.headers_mut();
     let origin = connect.page.origin().ascii_serialization();
     if let Ok(origin) = HeaderValue::from_str(&origin) {

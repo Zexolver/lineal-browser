@@ -1380,14 +1380,28 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid, swatch: &dyn Fn(&Url)
         if bottom <= 0.0 || top >= grid.map.end() || x0 >= grid.cols {
             continue;
         }
-        let (Some((y0, into)), Some((y1, out))) = (grid.map.locate(top.max(0.0)), grid.map.locate(bottom - 1.0)) else {
+        let (Some((y0, _)), Some((y1, _))) = (grid.map.locate(top.max(0.0)), grid.map.locate(bottom - 1.0)) else {
             continue;
         };
         let (rows, cols) = (y1 + 1 - y0, x1 - x0);
-        // The rows it fills (not one it only reaches the edge of).
-        let (t0, t1) =
-            (if into > 0.6 && y0 < y1 { y0 + 1 } else { y0 }, if out < 0.35 && y1 > y0 { y1 - 1 } else { y1 });
-        let (t0, t1) = if t0 <= t1 { (t0, t1) } else { (y0, y0) };
+        // (Not under something drawn over it: a panel the list scrolls behind.)
+        let centre = (pos.x + size.width / 2.0, (pos.y as f64 + size.height as f64 / 2.0 - scroll.y) as f32);
+        if covered(doc, id, centre) {
+            continue;
+        }
+        // The rows its square takes: as many as its height makes (a row a cell high, about 24px
+        // of a square) about its middle, not every row it reaches into: rows are as tall as the
+        // text beside them, and icons in a column would run together.
+        let want = (size.height as f64 / 24.0).round().clamp(1.0, 3.0) as usize;
+        let (m, f) = grid.map.locate((top.max(0.0) + bottom) / 2.0).unwrap_or((y0, 0.5));
+        let (t0, t1) = match want {
+            1 => (m, m),
+            2 if f < 0.5 => (m.saturating_sub(1), m),
+            2 => (m, m + 1),
+            _ => (m.saturating_sub(1), m + 1),
+        };
+        let (t0, t1) = (t0.max(y0), t1.min(y1).min(grid.rows - 1));
+        let (t0, t1) = if t0 <= t1 { (t0, t1) } else { (m, m) };
         if let Some((rgb, alpha)) = fill {
             let behind = behind_of(grid, x0..x1, t0..=t1);
             // A server without a picture, its initials on a box of the site's one colour: a
@@ -1534,7 +1548,7 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid, swatch: &dyn Fn(&Url)
                 .and_then(|u| swatch(&u).iter().copied().find(apart))
                 .unwrap_or_else(|| tile_color(&key));
             tile_over(grid, x0..x1, t0..=t1, &[behind], tile);
-            let row = middle.clamp(t0, t1);
+            let row = t0 + (t1 - t0) / 2;
             let width = initials.chars().count();
             let start = x0 + cols.saturating_sub(width) / 2;
             for (i, ch) in initials.chars().enumerate() {
@@ -1673,6 +1687,33 @@ fn tile_color(key: &str) -> [u8; 3] {
     ];
     let hash = key.bytes().fold(2_166_136_261_u32, |h, b| (h ^ b as u32).wrapping_mul(16_777_619));
     COLOURS[hash as usize % COLOURS.len()]
+}
+
+/// Whether something is drawn over element `id` at `point` (in the viewport): what is on top
+/// there is neither it, nor in it, nor what holds it, and has a background of its own on the
+/// way up to what holds both (a see-through overlay, as a link stretched over a card, isn't).
+fn covered(doc: &BaseDocument, id: blitz_dom::NodeId, (x, y): (f32, f32)) -> bool {
+    use blitz_dom::util::ToColorColor as _;
+    let Ok(Some(top)) = crate::js::contain_traced(|| doc.element_from_point(x, y)) else { return false };
+    let ancestors_of = |mut n: Option<blitz_dom::NodeId>| {
+        let mut all = Vec::new();
+        while let Some(at) = n {
+            all.push(at);
+            n = doc.get_node(at).and_then(|n| n.parent);
+        }
+        all
+    };
+    let mine = ancestors_of(Some(id));
+    if mine.contains(&top) || ancestors_of(Some(top)).contains(&id) {
+        return false;
+    }
+    ancestors_of(Some(top)).into_iter().take_while(|n| !mine.contains(n)).any(|n| {
+        doc.get_node(n).and_then(|n| n.primary_styles()).is_some_and(|s| {
+            let c =
+                s.get_background().background_color.resolve_to_absolute(&s.clone_color()).as_color_color().to_rgba8();
+            c.a >= 128 || background_picture(doc.get_node(n).unwrap())
+        })
+    })
 }
 
 /// The colour of the page around an icon's cells: the one most of the cells just outside them
