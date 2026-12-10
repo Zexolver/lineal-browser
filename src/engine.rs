@@ -227,7 +227,7 @@ pub(crate) fn resolve(doc: &mut BaseDocument) {
         doc.resolve(leap());
     }
     relayout_stale_text(doc, |doc| doc.resolve(leap()));
-    rebreak_plain_text(doc);
+    rebreak_text(doc);
     fix_containing_blocks(doc);
     hide_clipped_away(doc);
     place_hoisted(doc);
@@ -319,15 +319,10 @@ fn clips_all(value: &str, width: f32, height: f32) -> bool {
     false
 }
 
-/// Blitz breaks an element's text into lines both when it is measured and when it is laid out,
-/// in one shared layout. A measurement that comes after the final layout (a grid measuring its
-/// items at their narrowest, say) leaves the text broken for the wrong width, and the layout
-/// cache keeps it that way: on GitHub's issue list every title stood one letter per line in
-/// its full-width box. These are text broken for another width than its box's that runs out of
-/// the box; laying them out again comes out right (the narrow measurement is cached by then).
-/// Each is (node, the width it was broken at, its box's width) in bits.
+/// What the layout left wrong in a way laying it out again (from scratch) puts right: blocks
+/// whose children it skipped, and text laid out from nodes that are gone. Each is (node, two
+/// sizes in bits) so that what a second layout leaves as it was is not tried again.
 fn stale_text(doc: &BaseDocument) -> Vec<(blitz_dom::NodeId, u32, u32)> {
-    let scale = doc.viewport().scale();
     let tree = doc.tree();
     STUCK_TEXT.with_borrow(|stuck| {
         tree.iter()
@@ -358,41 +353,21 @@ fn stale_text(doc: &BaseDocument) -> Vec<(blitz_dom::NodeId, u32, u32)> {
                     let key = (id, u32::MAX, u32::MAX);
                     return (!stuck.contains(&key)).then_some(key);
                 }
-                let l = node.unrounded_layout();
-                let width = l.size.width
-                    - l.padding.left
-                    - l.padding.right
-                    - l.border.left
-                    - l.border.right
-                    - l.scrollbar_size.width;
-                let height = l.size.height
-                    - l.padding.top
-                    - l.padding.bottom
-                    - l.border.top
-                    - l.border.bottom
-                    - l.scrollbar_size.height;
-                let broken_at = text.layout.layout_max_advance() / scale;
-                // Broken too narrow and running out of the bottom of its box, or broken wider
-                // than its box (and cut off at its edge).
-                // (Plain text is broken again in place instead: see `rebreak_plain_text`.)
-                let stale = text.layout.len() > 1
-                    && !text.layout.inline_boxes().is_empty()
-                    && width > 0.0
-                    && broken_at.is_finite()
-                    && (broken_at > width + 2.0
-                        || broken_at < width - 2.0 && text.layout.height() / scale > height + 2.0);
-                let key = (id, broken_at.to_bits(), width.to_bits());
-                (stale && !stuck.contains(&key)).then_some(key)
+                // (Text broken for another width than its box's is broken again in place:
+                // see `rebreak_text`.)
+                None
             })
             .collect()
     })
 }
 
-/// Text with nothing but text in it (no inline boxes) that the layout left broken for another
-/// width than its box's (see [`stale_text`]) is broken again for its box, in place: the box is
-/// the right size, only its lines are not. Laying it out again does not always help, as a later
-/// measurement can break it wrong again (GitHub's README came out cut off at its edge).
-fn rebreak_plain_text(doc: &mut BaseDocument) {
+/// Blitz breaks an element's text into lines both when measuring and when laying out, in one
+/// shared layout, so a measurement that comes after the final layout leaves the text broken for
+/// another width than its box's (GitHub's issue titles stood a letter a line, its README ran off
+/// its edge). Such text is broken again for its box, in place, and the boxes in it (labels,
+/// buttons) moved along: the box is the right size, only its lines are not. (Laying it out again
+/// does not help: a later measurement breaks it wrong again.)
+fn rebreak_text(doc: &mut BaseDocument) {
     use parley::layout::{Alignment, AlignmentOptions};
     use style::values::specified::TextAlignKeyword;
     let scale = doc.viewport().scale();
@@ -412,11 +387,8 @@ fn rebreak_plain_text(doc: &mut BaseDocument) {
                 - l.border.right
                 - l.scrollbar_size.width;
             let broken_at = text.layout.layout_max_advance() / scale;
-            let wrong = text.layout.inline_boxes().is_empty()
-                && !text.layout.is_empty()
-                && width > 0.0
-                && broken_at.is_finite()
-                && (broken_at - width).abs() > 2.0;
+            let wrong =
+                !text.layout.is_empty() && width > 0.0 && broken_at.is_finite() && (broken_at - width).abs() > 2.0;
             if !wrong {
                 return None;
             }
@@ -438,8 +410,38 @@ fn rebreak_plain_text(doc: &mut BaseDocument) {
         else {
             continue;
         };
+        // Where each box in the text (a label, a button) sits in its line, before and after.
+        let boxes = |layout: &parley::Layout<blitz_dom::node::TextBrush>| {
+            let mut at = HashMap::new();
+            for line in layout.lines() {
+                for item in line.items() {
+                    if let parley::layout::PositionedLayoutItem::InlineBox(b) = item {
+                        at.insert(b.id, (b.x, b.y));
+                    }
+                }
+            }
+            at
+        };
+        let before = boxes(&text.layout);
         text.layout.break_all_lines(Some(width * scale));
         text.layout.align(alignment, AlignmentOptions { align_when_overflowing: false });
+        let after = boxes(&text.layout);
+        // The boxes move with their place in the line (those taken out of the flow stay).
+        for (box_id, (x, y)) in after {
+            let Some(&(x0, y0)) = before.get(&box_id) else { continue };
+            let (dx, dy) = ((x - x0) / scale, (y - y0) / scale);
+            let Some(node) = doc.get_node_mut(blitz_dom::NodeId::from_u64(box_id)) else { continue };
+            use style::computed_values::{float::T as Float, position::T as Position};
+            let in_flow = node.primary_styles().is_some_and(|s| {
+                !matches!(s.clone_position(), Position::Absolute | Position::Fixed) && s.clone_float() == Float::None
+            });
+            if in_flow && (dx != 0.0 || dy != 0.0) {
+                node.unrounded_layout_mut().location.x += dx;
+                node.unrounded_layout_mut().location.y += dy;
+                node.final_layout_mut().location.x += dx;
+                node.final_layout_mut().location.y += dy;
+            }
+        }
     }
 }
 
