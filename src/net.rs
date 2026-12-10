@@ -32,11 +32,13 @@ pub struct Request {
     pub body: Option<String>,
     /// Reload: check with the server even if the cache says the page is fresh.
     pub revalidate: bool,
+    /// The page a link, form or script on it came from (sent as `Referer`, as browsers do).
+    pub referrer: Option<Url>,
 }
 
 impl Request {
     pub fn get(url: Url) -> Self {
-        Self { url, method: Method::Get, body: None, revalidate: false }
+        Self { url, method: Method::Get, body: None, revalidate: false, referrer: None }
     }
 }
 
@@ -138,6 +140,25 @@ fn outcome_from_entry(entry: Entry) -> Outcome {
     Outcome::Doc(Document { url: entry.url, mime, text, status: entry.status })
 }
 
+/// What a browser sends as `Referer` going from page `from` to `to` (the default policy,
+/// strict-origin-when-cross-origin): the whole address within a site, only the site to another,
+/// nothing from a secure page to an insecure one. Brave Search, for one, puts a "check this link"
+/// page in front of every result followed without it.
+fn referrer_header(from: &Url, to: &Url) -> Option<String> {
+    if !matches!(from.scheme(), "http" | "https") || (from.scheme() == "https" && to.scheme() == "http") {
+        return None;
+    }
+    if from.origin() == to.origin() {
+        let mut whole = from.clone();
+        whole.set_fragment(None);
+        let _ = whole.set_username("");
+        let _ = whole.set_password(None);
+        Some(whole.to_string())
+    } else {
+        Some(format!("{}/", from.origin().ascii_serialization()))
+    }
+}
+
 async fn fetch_http(http: &Http, req: &Request) -> Result<Outcome, String> {
     let cacheable = req.method == Method::Get;
     let mut stale = None;
@@ -156,6 +177,9 @@ async fn fetch_http(http: &Http, req: &Request) -> Result<Outcome, String> {
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(req.body.clone().unwrap_or_default()),
     };
+    if let Some(referrer) = req.referrer.as_ref().and_then(|from| referrer_header(from, &req.url)) {
+        builder = builder.header(reqwest::header::REFERER, referrer);
+    }
     if let Some(entry) = &stale {
         if let Some(etag) = &entry.etag {
             builder = builder.header(reqwest::header::IF_NONE_MATCH, etag);
@@ -379,6 +403,16 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn referrers_as_browsers_send_them() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        let r = |from: &str, to: &str| super::referrer_header(&u(from), &u(to));
+        assert_eq!(r("https://a.test/p?q=1#top", "https://a.test/other").as_deref(), Some("https://a.test/p?q=1"));
+        assert_eq!(r("https://search.test/search?q=x", "https://site.test/").as_deref(), Some("https://search.test/"));
+        assert_eq!(r("https://a.test/", "http://b.test/"), None, "not from a secure page to an insecure one");
+        assert_eq!(r("about:home", "https://a.test/"), None);
+    }
+
     use super::*;
 
     #[test]

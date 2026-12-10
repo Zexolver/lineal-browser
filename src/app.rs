@@ -446,8 +446,11 @@ impl App {
             Msg::Navigate(options) => {
                 // The page that asked (a link, a form) may be in a tab that isn't on screen.
                 let tab = self.tab_of(|p| p.doc_id() == options.source_document).unwrap_or(self.current);
-                let req = request_from(options);
-                self.with_tab(tab, |app| app.navigate(req));
+                let mut req = request_from(options);
+                self.with_tab(tab, |app| {
+                    req.referrer = Some(app.url.clone());
+                    app.navigate(req)
+                });
             }
             Msg::Redraw => {
                 self.engine.redraw_seen();
@@ -610,7 +613,9 @@ impl App {
     /// A script set `location`: go there.
     fn follow_script_navigation(&mut self) {
         if let Some((url, replace)) = self.page.as_mut().and_then(|p| p.take_script_navigation()) {
-            self.load(Request::get(url), !replace, None);
+            let mut req = Request::get(url);
+            req.referrer = Some(self.url.clone());
+            self.load(req, !replace, None);
         }
     }
 
@@ -983,7 +988,13 @@ fn request_from(options: NavigationOptions) -> Request {
         Body::Empty => None,
     };
     if post {
-        Request { url: options.url, method: Method::Post, body: Some(body.unwrap_or_default()), revalidate: false }
+        Request {
+            url: options.url,
+            method: Method::Post,
+            body: Some(body.unwrap_or_default()),
+            revalidate: false,
+            referrer: None,
+        }
     } else {
         Request::get(options.url)
     }
