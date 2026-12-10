@@ -194,12 +194,38 @@ impl js::Host for PageHost<'_> {
         if let Some(fetched) = self.state.modules.remove(url) {
             return fetched.map_err(|why| format!("Could not load the module {url}: {why}"));
         }
-        // Not fetched ahead (named only at run time): fetch it now if that's possible.
+        // Not fetched ahead (named only at run time): fetch it now if that's possible, and with
+        // it everything it imports, however deep, a level at a time with each level's modules
+        // all in flight together. The engine asks for them one by one, and fetching each only
+        // then cost a round trip apiece with the page frozen (tens of seconds on Brave Search).
         let parsed = Url::parse(url).map_err(|e| e.to_string())?;
-        match self.state.fetcher.fetch_now(&parsed) {
-            Some(result) => result.map_err(|why| format!("Could not load the module {url}: {why}")),
-            None => Err(format!("The module {url} was not loaded ahead of time")),
+        let mut level = vec![parsed];
+        let mut seen: std::collections::HashSet<Url> = level.iter().cloned().collect();
+        while !level.is_empty() {
+            let Some(results) = self.state.fetcher.fetch_all_now(&level) else {
+                return Err(format!("The module {url} was not loaded ahead of time"));
+            };
+            let mut next = Vec::new();
+            for (module, result) in level.iter().zip(results) {
+                if let Ok(source) = &result {
+                    for specifier in js::imports::static_imports(source) {
+                        if let Ok(dep) = self.state.import_map.resolve(&specifier, module)
+                            && !self.state.modules.contains_key(dep.as_str())
+                            && seen.insert(dep.clone())
+                        {
+                            next.push(dep);
+                        }
+                    }
+                }
+                self.state.modules.insert(module.to_string(), result);
+            }
+            level = next;
         }
+        self.state
+            .modules
+            .remove(url)
+            .unwrap_or_else(|| Err("it was not fetched".into()))
+            .map_err(|why| format!("Could not load the module {url}: {why}"))
     }
 
     fn call(&mut self, op: u32, args: &[Value]) -> Result<Value, String> {
@@ -1001,6 +1027,11 @@ pub trait Fetcher {
     /// (one named only at run time by `import(...)`). `None` if blocking isn't possible here.
     fn fetch_now(&self, _url: &Url) -> Option<Result<String, String>> {
         None
+    }
+
+    /// [`Fetcher::fetch_now`] for several at once (all in flight together), in their order.
+    fn fetch_all_now(&self, urls: &[Url]) -> Option<Vec<Result<String, String>>> {
+        urls.iter().map(|u| self.fetch_now(u)).collect()
     }
 }
 

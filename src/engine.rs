@@ -1651,6 +1651,33 @@ impl crate::script::Fetcher for ScriptNet {
         });
         Some(wait.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| Err("it took too long".into())))
     }
+
+    fn fetch_all_now(&self, urls: &[Url]) -> Option<Vec<Result<String, String>>> {
+        if self.net.rt.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return None;
+        }
+        let waits: Vec<_> = urls
+            .iter()
+            .map(|url| {
+                let (done, wait) = std::sync::mpsc::channel();
+                let (net, url) = (self.net.clone(), url.clone());
+                self.net.rt.spawn(async move {
+                    let _ = done.send(script_text(net, url).await);
+                });
+                wait
+            })
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        Some(
+            waits
+                .into_iter()
+                .map(|wait| {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    wait.recv_timeout(left).unwrap_or_else(|_| Err("it took too long".into()))
+                })
+                .collect(),
+        )
+    }
 }
 
 async fn fetch_resource(http: &crate::net::Http, req: &Request) -> Option<(Url, Bytes)> {
