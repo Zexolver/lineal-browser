@@ -497,6 +497,14 @@ section("smaller things", () => {
   eq("Image currentSrc without src", img.currentSrc, "");
   window.__img = "no load yet"; img.onload = () => { window.__img = "loaded"; }; img.src = "/x.png";
   eq("Image currentSrc", img.currentSrc.endsWith("/x.png"), true);
+  // DOMParser and createHTMLDocument give documents Document's own methods work on (DOMPurify
+  // calls them directly).
+  const pdoc = new DOMParser().parseFromString("<p>a<b>b</b></p>", "text/html");
+  const pbody = Document.prototype.getElementsByTagName.call(pdoc, "body")[0];
+  const made = document.implementation.createHTMLDocument("Made");
+  made.body.innerHTML = "<i>x</i><i>y</i>";
+  eq("detached documents", [pdoc instanceof Document, pdoc.nodeType, pbody === pdoc.body, pbody.innerHTML, pdoc.documentElement.localName, made.title, made.querySelectorAll("i").length, document.querySelectorAll("#made-never").length, pdoc.body.isConnected],
+    [true, 9, true, "<p>a<b>b</b></p>", "html", "Made", 2, 0, false]);
   const parsed = new DOMParser().parseFromString("<title>T</title><p id='p' class='c'>x <b>y</b></p>", "text/html");
   eq("DOMParser", [parsed.title, parsed.querySelector("#p").textContent, parsed.getElementById("p").className, parsed.querySelectorAll("b").length], ["T", "x y", "c", 1]);
   eq("XMLSerializer", new XMLSerializer().serializeToString(parsed.querySelector("b")), "<b>y</b>");

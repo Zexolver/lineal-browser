@@ -1812,7 +1812,17 @@
     get links() { return this.querySelectorAll("a[href],area[href]"); }
     get scripts() { return this.querySelectorAll("script"); }
     get fonts() { return { ready: Promise.resolve(), load() { return Promise.resolve([]); }, check() { return true; }, addEventListener() {}, removeEventListener() {} }; }
-    get implementation() { return { hasFeature() { return true; }, createHTMLDocument() { throw new DOMException("Not supported", "NotSupportedError"); } }; }
+    get implementation() {
+      return {
+        hasFeature() { return true; },
+        createHTMLDocument(title) {
+          const root = document.createElement("html");
+          root.innerHTML = "<head>" + (title === undefined ? "" : "<title></title>") + "</head><body></body>";
+          if (title !== undefined) root.querySelector("title").textContent = String(title);
+          return detachedDocument(root, "text/html");
+        },
+      };
+    }
     createElement(name) {
       name = String(name).toLowerCase();
       const cls = name.includes("-") ? registry.get(name) : null;
@@ -4007,19 +4017,37 @@
   const Audio = function Audio(src) { const el = document.createElement("audio"); if (src !== undefined) el.setAttribute("src", src); return el; };
   Audio.prototype = exported.HTMLAudioElement.prototype;
   // Another document isn't available; parsing gives the parsed tree with a document's lookups.
+  // A document of its own (what DOMParser and createHTMLDocument make): its node is the <html>
+  // element it was parsed into, kept out of the page, so Document's own methods work on it
+  // (sanitizers such as DOMPurify call them on it directly).
+  const detachedDocument = (root, type) => {
+    const doc = Object.create(Document.prototype);
+    doc[ID] = root[ID];
+    const child = (name) => Array.from(root.children).find((c) => c.localName === name) || null;
+    const fixed = (value) => ({ value, configurable: true });
+    Object.defineProperties(doc, {
+      documentElement: { get: () => root, configurable: true },
+      head: { get: () => child("head"), configurable: true },
+      body: { get: () => child("body"), configurable: true },
+      firstChild: { get: () => root, configurable: true }, lastChild: { get: () => root, configurable: true },
+      firstElementChild: { get: () => root, configurable: true }, lastElementChild: { get: () => root, configurable: true },
+      childNodes: { get: () => { const l = new NodeList(); l.push(root); return l; }, configurable: true },
+      children: { get: () => { const l = new HTMLCollection(); l.push(root); return l; }, configurable: true },
+      parentNode: fixed(null), parentElement: fixed(null), ownerDocument: fixed(null), defaultView: fixed(null), location: fixed(null),
+      contentType: fixed(type), URL: fixed("about:blank"), documentURI: fixed("about:blank"), readyState: fixed("complete"),
+      isConnected: fixed(false),
+      // (The page's id table only knows its own elements.)
+      getElementById: fixed((id) => root.querySelector("#" + CSS.escape(String(id)))),
+    });
+    return doc;
+  };
   class DOMParser {
     parseFromString(text, type) {
       const root = document.createElement("html");
       root.innerHTML = String(text);
-      const find = (name) => root.querySelector(name);
-      return {
-        nodeType: 9, contentType: String(type || "text/html"), documentElement: root, head: find("head"), body: find("body") || root,
-        get title() { const t = find("title"); return t ? t.textContent : ""; },
-        querySelector: (sel) => root.querySelector(sel), querySelectorAll: (sel) => root.querySelectorAll(sel),
-        getElementById: (id) => root.querySelector("#" + CSS.escape(id)), getElementsByTagName: (name) => root.getElementsByTagName(name),
-        getElementsByClassName: (name) => root.getElementsByClassName(name),
-        createElement: (name) => document.createElement(name), createTextNode: (data) => document.createTextNode(data),
-      };
+      // (A document always has a body to put things in.)
+      if (!Array.from(root.children).some((c) => c.localName === "body")) root.appendChild(document.createElement("body"));
+      return detachedDocument(root, String(type || "text/html"));
     }
   }
   class XMLSerializer { serializeToString(node) { return node.nodeType === 1 ? node.outerHTML : node.nodeType === 9 ? node.documentElement.outerHTML : node.textContent; } }
