@@ -302,13 +302,20 @@ impl js::Host for PageHost<'_> {
                 self.node(parent)?;
                 self.node(node)?;
                 self.state.stale_layout = true;
-                match args.get(2).and_then(Value::num).and_then(node_id) {
-                    Some(before) => {
-                        if self.node(before)?.parent != Some(parent) {
-                            return Err("The reference node is not a child of this node".into());
-                        }
-                        self.doc.mutate().insert_nodes_before(before, &[node]);
-                    }
+                let mut before = args.get(2).and_then(Value::num).and_then(node_id);
+                if let Some(anchor) = before
+                    && self.node(anchor)?.parent != Some(parent)
+                {
+                    return Err("The reference node is not a child of this node".into());
+                }
+                // Inserting a node before itself (`el.prepend(el.firstChild)`) puts it before
+                // its next sibling, as the DOM says: it's taken out first, so it can't be the anchor.
+                if before == Some(node) {
+                    let siblings = &self.node(parent)?.children;
+                    before = siblings.iter().position(|&c| c == node).and_then(|i| siblings.get(i + 1)).copied();
+                }
+                match before {
+                    Some(before) => self.doc.mutate().insert_nodes_before(before, &[node]),
                     None => self.doc.mutate().append_children(parent, &[node]),
                 }
                 Value::Undefined

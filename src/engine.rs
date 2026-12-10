@@ -2434,6 +2434,20 @@ mod script_input_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_node_put_before_itself_stays_where_it_is() {
+        // example.org's own script: `body.prepend(p)` with `p` already the first child.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let html = r##"<!doctype html><body><p id="a">a</p><p id="b">b</p><script>
+            const b = document.body, a = document.getElementById("a");
+            b.prepend(a);
+            b.insertBefore(document.getElementById("b"), document.getElementById("b"));
+            console.log([...b.children].map((e) => e.localName + (e.id ? "#" + e.id : "")).join(" "));
+            </script>"##;
+        let _page = page_of(tx, html);
+        assert_eq!(said(), ["p#a p#b script"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_script_can_cancel_a_link_and_route_instead() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut page = page(tx);
