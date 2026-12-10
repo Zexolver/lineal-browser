@@ -1271,55 +1271,159 @@ fn tag(node: &blitz_dom::Node) -> Option<&str> {
 }
 
 /// Images aren't drawn yet: show a box with the alt text where each one sits.
+/// Images aren't fetched (a terminal can't show them well), so each `<img>` is drawn here, by
+/// what it stands for: an emoji picture (chat apps swap emoji for pictures whose alt text is the
+/// emoji) as the emoji itself, a small image (an avatar, an icon) as its initials or nothing, a
+/// larger one as a box a shade off the page's background with its alt text. Never over text.
 fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
     let scroll = doc.viewport_scroll();
     let mut stack = vec![doc.root_node().id];
     while let Some(id) = stack.pop() {
         let Some(node) = doc.get_node(id) else { continue };
         stack.extend(node.children.iter().copied());
-        if tag(node) != Some("img") {
+        let picture = tag(node) == Some("img");
+        if !picture
+            && !(background_picture(node)
+                && node
+                    .children
+                    .iter()
+                    .all(|&c| doc.get_node(c).is_none_or(|c| !c.is_text_node() || c.text_content().trim().is_empty())))
+        {
             continue;
         }
         let size = node.final_layout().size;
-        if size.width < CELL_W as f32 || size.height < 4.0 {
+        if size.width < 4.0 || size.height < 4.0 {
             continue;
         }
+        // (Where it is on the page, the scrolling of the boxes it is in included.)
         let pos = node.absolute_position(0.0, 0.0);
         let x0 = (pos.x as f64 / CELL_W).round().max(0.0) as usize;
-        let x1 = (((pos.x + size.width) as f64 / CELL_W).round() as usize).min(grid.cols);
+        let x1 = (((pos.x + size.width) as f64 / CELL_W).round() as usize).min(grid.cols).max(x0 + 1);
         let (top, bottom) = (pos.y as f64 - scroll.y, pos.y as f64 + size.height as f64 - scroll.y);
-        if bottom <= 0.0 || top >= grid.map.end() || x0 >= x1 {
+        if bottom <= 0.0 || top >= grid.map.end() || x0 >= grid.cols {
             continue;
         }
         let (Some((y0, _)), Some((y1, _))) = (grid.map.locate(top.max(0.0)), grid.map.locate(bottom - 1.0)) else {
             continue;
         };
-        let y1 = y1 + 1;
-        let alt = node.attr(blitz_dom::local_name!("alt")).unwrap_or("").trim().to_string();
-        // Never cover text: small images (icons, avatars) often overlap a line's row slightly.
+        let (rows, cols) = (y1 + 1 - y0, x1 - x0);
+        // What it stands for: its alt text, else the label of it or of what holds it (a server's
+        // icon in a button labelled with the server's name).
+        let label = |n: &blitz_dom::Node| {
+            [blitz_dom::local_name!("alt"), blitz_dom::local_name!("aria-label"), blitz_dom::local_name!("title")]
+                .into_iter()
+                .find_map(|a| n.attr(a).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned))
+        };
+        let mut alt = label(node).unwrap_or_default();
+        let mut up = node.parent;
+        for _ in 0..4 {
+            if !alt.is_empty() {
+                break;
+            }
+            let Some(parent) = up.and_then(|p| doc.get_node(p)) else { break };
+            alt = parent.attr(blitz_dom::local_name!("aria-label")).map(str::trim).unwrap_or("").to_owned();
+            up = parent.parent;
+        }
+        // ("Test Guild, selected": the name is before the comma.)
+        if !picture && let Some((name, _)) = alt.split_once(',') {
+            alt = name.trim().to_owned();
+        }
         let free = |c: &crate::paint::Cell| matches!(c.ch, ' ' | '▀');
-        for row in y0..y1.max(y0 + 1).min(grid.rows) {
+        let text_color = |bg: [u8; 3]| if luminance(bg) > 128 { [90, 90, 100] } else { [170, 170, 180] };
+        // An emoji, or a custom one (`:name:`): its text, where the picture would be.
+        let emoji = !alt.is_empty()
+            && alt.chars().count() <= 8
+            && alt.chars().all(|c| !c.is_alphanumeric() && !c.is_ascii() || c == '\u{200d}' || c == '\u{fe0f}');
+        let custom = alt.len() > 2 && alt.starts_with(':') && alt.ends_with(':');
+        // (A picture in a line of text reaches into the rows around it: its middle is in its line.)
+        let middle = grid.map.locate((top.max(0.0) + bottom) / 2.0).map_or(y0, |(r, _)| r);
+        if emoji || custom {
+            let row = middle;
+            let room = if emoji { cols.max(2) } else { cols };
+            let mut col = x0;
+            for ch in alt.chars().filter(|&c| emoji || c != ':') {
+                let w = crate::idfont::cells(ch) as usize;
+                if col + w > x0 + room || col + w > grid.cols {
+                    break;
+                }
+                let cell = &mut grid.cells[row * grid.cols + col];
+                if !free(cell) && w > 0 {
+                    break;
+                }
+                if w == 0 {
+                    continue; // a joiner or variation selector: nothing a terminal shows
+                }
+                let bg = cell.bg;
+                *cell = crate::paint::Cell { ch, fg: text_color(bg), bg, attrs: 0, marks: [0; 2] };
+                col += w;
+            }
+            continue;
+        }
+        // An avatar, an icon: its initials, on a tile a shade off what is behind it (as apps
+        // show a server or a person without a picture), or nothing if it stands for nothing.
+        if cols <= 6 && rows <= 3 {
+            let initials: String =
+                alt.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).collect();
+            if initials.is_empty() {
+                continue;
+            }
+            let row = middle;
+            let width = initials.chars().count().max(2).min(cols.max(2));
+            let start = (x0 + cols.saturating_sub(width) / 2).min(grid.cols.saturating_sub(width));
+            let behind = grid.cells[row * grid.cols + start].bg;
+            let tile =
+                behind.map(|c| if luminance(behind) > 128 { c.saturating_sub(24) } else { c.saturating_add(30) });
+            for i in 0..width {
+                let cell = &mut grid.cells[row * grid.cols + start + i];
+                if free(cell) {
+                    let ch = initials.chars().nth(i).unwrap_or(' ');
+                    *cell = crate::paint::Cell {
+                        ch,
+                        fg: text_color(tile),
+                        bg: tile,
+                        attrs: crate::paint::attr::BOLD,
+                        marks: [0; 2],
+                    };
+                }
+            }
+            continue;
+        }
+        if !picture {
+            continue; // a large background picture is decoration
+        }
+        // A picture: a box a shade lighter (or darker) than what is behind it, with its alt text.
+        let behind = grid.cells[y0 * grid.cols + x0].bg;
+        let shade = |c: u8| if luminance(behind) > 128 { c.saturating_sub(18) } else { c.saturating_add(22) };
+        let bg = behind.map(shade);
+        for row in y0..(y1 + 1).min(grid.rows) {
             for col in x0..x1 {
                 let cell = &mut grid.cells[row * grid.cols + col];
                 if free(cell) {
-                    *cell =
-                        crate::paint::Cell { ch: ' ', fg: [90, 90, 100], bg: [228, 228, 234], attrs: 0, marks: [0; 2] };
+                    *cell = crate::paint::Cell { ch: ' ', fg: text_color(bg), bg, attrs: 0, marks: [0; 2] };
                 }
             }
         }
-        if alt.is_empty() || y1 - y0 < 1 {
-            continue;
-        }
-        let row = y0 + (y1.saturating_sub(y0)) / 2;
-        if row < grid.rows {
-            for (i, ch) in alt.chars().take(x1 - x0).enumerate() {
+        if !alt.is_empty() {
+            let row = y0 + (rows.saturating_sub(1)) / 2;
+            for (i, ch) in alt.chars().take(cols).enumerate() {
                 let cell = &mut grid.cells[row * grid.cols + x0 + i];
-                if cell.bg == [228, 228, 234] {
+                if cell.bg == bg && cell.ch == ' ' {
                     cell.ch = ch;
                 }
             }
         }
     }
+}
+
+/// Whether an element's background is a picture (which isn't fetched: see `image_placeholders`).
+fn background_picture(node: &blitz_dom::Node) -> bool {
+    use style::values::computed::image::Image;
+    node.primary_styles()
+        .is_some_and(|s| s.get_background().background_image.0.iter().any(|i| matches!(i, Image::Url(_))))
+}
+
+fn luminance([r, g, b]: [u8; 3]) -> u32 {
+    (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000
 }
 
 /// Where (in page coordinates) the caret goes: at a UTF-16 `offset` into a text node, or at the
@@ -1956,6 +2060,65 @@ mod layout_fix_tests {
         let text = page.paint().text();
         let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
         assert_eq!(lines, ["┌───┬───┐", "│ a │ b │", "├───┼───┤", "│ c │ d │", "└───┴───┘"], "{text}");
+    }
+
+    fn plain_engine() -> Engine {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let jar = crate::profile::Profile::ephemeral().cookie_jar("default").unwrap();
+        let cache = Arc::new(crate::cache::HttpCache::disabled());
+        let http = crate::net::client(jar, cache, Arc::new(crate::blocker::Blocker::disabled())).unwrap();
+        Engine::new(http, tx)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pictures_are_drawn_by_what_they_stand_for() {
+        let engine = plain_engine();
+        let html = r#"<body style="margin:0; background:#222; color:#ddd">
+            <p>hi <img alt="😀" src="x.png" style="width:20px;height:20px"> there</p>
+            <p>name <img alt="Ada Lovelace" src="a.png" style="width:32px;height:32px"></p>
+            <div style="width:24px;height:24px;border-radius:50%;background:#3a3"></div>"#;
+        let mut page = engine.page(html, &Url::parse("https://lineal.test/").unwrap(), 40, 10);
+        let grid = page.paint();
+        let text = grid.text();
+        assert!(
+            text.lines().any(|l| l.contains("hi 😀") && l.contains("there")),
+            "an emoji picture is the emoji: {text:?}"
+        );
+        assert!(text.lines().any(|l| l.trim() == "AL"), "an avatar is its initials: {text:?}");
+        assert!(text.contains('●') && !text.contains('▀'), "a small disc is a dot, not a blob: {text:?}");
+        assert!(grid.cells.iter().all(|c| c.bg != [228, 228, 234]), "no light grey boxes on a dark page");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_scrolls_in_a_box_stays_in_it() {
+        let engine = plain_engine();
+        let line = |n| format!(r#"<div style="position:relative; z-index:1">line {n}</div>"#);
+        let html = format!(
+            r#"<body style="margin:0"><div id="s" style="height:96px; overflow:auto">{}</div><div>after the box</div>"#,
+            (1..=10).map(line).collect::<String>()
+        );
+        let mut page = engine.page(&html, &Url::parse("https://lineal.test/").unwrap(), 40, 12);
+        let text = page.paint().text();
+        assert!(text.contains("line 6") && !text.contains("line 7"), "{text:?}");
+        assert!(text.contains("after the box"), "nothing spills over what follows: {text:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_placeholder_stays_put_however_often_the_page_is_laid_out() {
+        let engine = plain_engine();
+        let html = r#"<body style="margin:0"><div style="height:32px"></div>
+            <div style="position:relative; display:flex; flex-direction:column; height:16px">
+              <div style="height:16px"></div><div><span style="position:absolute; top:0; left:0">here</span></div></div>
+            <div>below</div>"#;
+        let mut page = engine.page(html, &Url::parse("https://lineal.test/").unwrap(), 40, 10);
+        let first = page.paint().text();
+        for _ in 0..4 {
+            let root = page.doc.root_element().id;
+            page.doc.get_node_mut(root).unwrap().insert_damage(style::selector_parser::RestyleDamage::RELAYOUT);
+            resolve(&mut page.doc);
+        }
+        assert_eq!(page.paint().text(), first);
+        assert_eq!(first.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>(), ["here", "below"]);
     }
 
     #[tokio::test(flavor = "current_thread")]

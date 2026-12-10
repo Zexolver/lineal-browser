@@ -180,6 +180,51 @@ impl TermScene<'_> {
     }
 
     /// Records thin solid lines; returns false if the shape should be rasterized instead.
+    /// A small round shape (a status dot, the disc behind an icon or avatar) comes out of the
+    /// half-block cells as a lumpy blob: it is drawn as one `●` in its colour instead.
+    fn small_round(&mut self, transform: Affine, paint: &PaintRef<'_>, shape: &impl Shape) -> bool {
+        let Paint::Solid(color) = paint else { return false };
+        let c = transform.as_coeffs();
+        let rgba = color.to_rgba8();
+        if (rgba.a as f32) * self.alpha() < 100.0 || c[1] != 0.0 || c[2] != 0.0 {
+            return false;
+        }
+        let rect = match (shape.as_rounded_rect(), shape.as_circle()) {
+            (Some(rr), _) => {
+                let r = rr.rect();
+                let radii = rr.radii();
+                let least = radii.top_left.min(radii.top_right).min(radii.bottom_left).min(radii.bottom_right);
+                if least < r.width().min(r.height()) * 0.4 {
+                    return false;
+                }
+                r
+            }
+            (None, Some(circle)) => circle.bounding_box(),
+            // (Blitz gives rounded boxes as paths: one filling about a circle's share of its
+            // bounds is round.)
+            _ => {
+                let (b, area) = (shape.bounding_box(), shape.area().abs());
+                if !b.area().is_finite() || b.area() <= 0.0 || !(0.6..0.86).contains(&(area / b.area())) {
+                    return false;
+                }
+                b
+            }
+        };
+        let r = transform.transform_rect_bbox(rect);
+        if r.width() > CELL_W * 6.0 || r.height() > CELL_H * 3.0 || r.width() < 3.0 || r.height() < 3.0 {
+            return false;
+        }
+        let (cx, cy) = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
+        if !self.clip().contains(kurbo::Point::new(cx, cy)) {
+            return true;
+        }
+        self.runs += 1;
+        // Placed as a glyph whose body is at the shape's middle.
+        let (x, baseline) = (cx - CELL_W / 2.0, cy + CELL_H / 3.0);
+        self.text.push(Text { x, ch: '●', rgb: [rgba.r, rgba.g, rgba.b], attrs: 0, baseline, run: self.runs });
+        true
+    }
+
     /// An opaque box painted over text and lines hides them, as it does in a browser (a popup,
     /// a tooltip, a panel sliding over another): without this they showed through, jumbled with
     /// the box's own text.
@@ -354,6 +399,9 @@ impl PaintScene for TermScene<'_> {
     ) {
         let brush = brush.into();
         if self.thin_line(transform, &brush, shape, 0.0) {
+            return;
+        }
+        if self.small_round(transform, &brush, shape) {
             return;
         }
         if matches!(style, Fill::NonZero) {
