@@ -942,6 +942,7 @@ impl Page {
             }
         };
         let net = &self.net;
+        type_emphasis(&self.doc, &mut grid);
         image_placeholders(&self.doc, &mut grid, &|url| net.swatch(url));
         field_placeholders(&self.doc, &mut grid);
         if let Some(caret) = self.script.as_ref().and_then(|s| s.caret()) {
@@ -1880,6 +1881,148 @@ fn luminance([r, g, b]: [u8; 3]) -> u32 {
     (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000
 }
 
+/// The size the page gave text, which every cell shows alike (`Engine`'s user-agent sheet sets
+/// one size for all, to keep text on the grid): text the page made bigger than most of its text
+/// is bold, much bigger (a heading) bold and underlined, and small print italic, so the page
+/// keeps its order of importance (fading small text made pages harder to read).
+fn type_emphasis(doc: &BaseDocument, grid: &mut Grid) {
+    let scroll = doc.viewport_scroll();
+    let guard = doc.guard().read();
+    let mut sizes: HashMap<blitz_dom::NodeId, f32> = HashMap::new();
+    // Each run of text on screen: its cells and the size the page gave it.
+    let mut runs: Vec<(usize, usize, usize, f32)> = Vec::new();
+    let mut stack = vec![doc.root_node().id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else { continue };
+        stack.extend(node.children.iter().copied());
+        let Some(text) = node.element_data().and_then(|e| e.inline_layout_data.as_ref()) else { continue };
+        let pos = node.absolute_position(0.0, 0.0);
+        let layout = node.final_layout();
+        let (left, top) = (
+            pos.x as f64 + (layout.border.left + layout.padding.left) as f64,
+            pos.y as f64 + (layout.border.top + layout.padding.top) as f64 - scroll.y,
+        );
+        for line in text.layout.lines() {
+            for item in line.items() {
+                let parley::layout::PositionedLayoutItem::GlyphRun(run) = item else { continue };
+                let y = top + run.baseline() as f64;
+                if y < 0.0 || y > grid.map.end() {
+                    continue;
+                }
+                let Some((row, _)) = grid.map.locate(y - 2.0) else { continue };
+                let x0 = ((left + run.offset() as f64) / CELL_W).round().max(0.0) as usize;
+                let x1 = (((left + (run.offset() + run.advance()) as f64) / CELL_W).round() as usize).min(grid.cols);
+                if x0 >= x1 {
+                    continue;
+                }
+                let size = author_font_size(doc, &guard, run.style().brush.id, &mut sizes);
+                runs.push((row, x0, x1, size));
+            }
+        }
+    }
+    // Plain text is the size the page sets for all of it (its `body`'s).
+    let body = doc.try_root_element().and_then(|html| {
+        html.children.iter().copied().find(|&c| doc.get_node(c).is_some_and(|n| tag(n) == Some("body")))
+    });
+    let plain = body.map_or(16.0, |b| author_font_size(doc, &guard, b, &mut sizes));
+    for (row, x0, x1, size) in runs {
+        let attrs = match size / plain {
+            r if r >= 1.5 => crate::paint::attr::BOLD | crate::paint::attr::UNDERLINE,
+            r if r >= 1.15 => crate::paint::attr::BOLD,
+            // Small print (a status under a name, a time, a caption): set apart, not faded.
+            r if r <= 0.85 => crate::paint::attr::ITALIC,
+            _ => continue,
+        };
+        for cell in &mut grid.cells[row * grid.cols + x0..row * grid.cols + x1] {
+            if cell.ch != ' ' || attrs & crate::paint::attr::UNDERLINE != 0 {
+                cell.attrs |= attrs;
+            }
+        }
+    }
+}
+
+/// The font size (px) the page gives node `id`, before Lineal sets one for all: from its own
+/// `font-size` (the page's, not Lineal's), else its parent's. Sizes `calc()` makes are taken
+/// as the parent's.
+fn author_font_size(
+    doc: &BaseDocument,
+    guard: &style::shared_lock::SharedRwLockReadGuard,
+    id: blitz_dom::NodeId,
+    sizes: &mut HashMap<blitz_dom::NodeId, f32>,
+) -> f32 {
+    use style::properties::PropertyDeclaration;
+    use style_traits::ToCss;
+    if let Some(&known) = sizes.get(&id) {
+        return known;
+    }
+    let Some(node) = doc.get_node(id) else { return 16.0 };
+    let parent = |sizes: &mut HashMap<_, _>| node.parent.map_or(16.0, |p| author_font_size(doc, guard, p, sizes));
+    // (A text node is sized as its element.)
+    if !node.is_element() {
+        let size = parent(sizes);
+        sizes.insert(id, size);
+        return size;
+    }
+    let declared = node.primary_styles().and_then(|styles| {
+        styles.rules().self_and_ancestors().find_map(|rule| {
+            // (Not Lineal's own one size for all: the only `!important` user-agent rule. The
+            // default sizes, a heading's, count.)
+            if !rule.cascade_level().origin().is_author_origin() && rule.importance().important() {
+                return None;
+            }
+            // (A rule's `!important` declarations and its others each have a level of their own.)
+            let important = rule.importance().important();
+            let block = rule.style_source()?.read(guard);
+            // (The last one in a rule wins.)
+            block.declaration_importance_iter().rev().filter(|(_, i)| i.important() == important).find_map(|(d, _)| {
+                match d {
+                    PropertyDeclaration::FontSize(size) => Some(size.to_css_string()),
+                    _ => None,
+                }
+            })
+        })
+    });
+    let size = match declared {
+        None => parent(sizes),
+        Some(css) => {
+            let css = css.trim().to_ascii_lowercase();
+            let number = |unit: &str| css.strip_suffix(unit).and_then(|n| n.trim().parse::<f32>().ok());
+            let root = |sizes: &mut HashMap<_, _>| {
+                doc.try_root_element()
+                    .filter(|r| r.id != id)
+                    .map_or(16.0, |r| author_font_size(doc, guard, r.id, sizes))
+            };
+            if let Some(px) = number("px") {
+                px
+            } else if let Some(pt) = number("pt") {
+                pt * 4.0 / 3.0
+            } else if let Some(rem) = number("rem") {
+                rem * root(sizes)
+            } else if let Some(em) = number("em") {
+                em * parent(sizes)
+            } else if let Some(percent) = number("%") {
+                percent / 100.0 * parent(sizes)
+            } else {
+                match css.as_str() {
+                    "xx-small" => 9.0,
+                    "x-small" => 10.0,
+                    "small" => 13.0,
+                    "medium" => 16.0,
+                    "large" => 18.0,
+                    "x-large" => 24.0,
+                    "xx-large" => 32.0,
+                    "xxx-large" => 48.0,
+                    "smaller" => parent(sizes) / 1.2,
+                    "larger" => parent(sizes) * 1.2,
+                    _ => parent(sizes),
+                }
+            }
+        }
+    };
+    sizes.insert(id, size);
+    size
+}
+
 /// Where (in page coordinates) the caret goes: at a UTF-16 `offset` into a text node, or at the
 /// start of an element's content. Returns the top-left corner and the height.
 fn caret_spot(doc: &BaseDocument, (id, offset): (blitz_dom::NodeId, usize)) -> Option<(f64, f64, f64)> {
@@ -2657,6 +2800,26 @@ mod layout_fix_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(grid.text().contains("after"));
         assert!(grid.cells.iter().all(|c| c.bg != [200, 40, 180] && c.fg != [200, 40, 180]), "the picture isn't drawn");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn text_keeps_its_importance_without_its_size() {
+        let engine = plain_engine();
+        let html = r#"<body style="margin:0; font-size:16px"><h1>Heading</h1>
+            <p style="font-size:1.25rem">Lead</p><p>Plain words</p><p style="font-size:12px">Small print</p>"#;
+        let mut page = engine.page(html, &Url::parse("https://lineal.test/").unwrap(), 40, 16);
+        let grid = page.paint();
+        use crate::paint::attr::{BOLD, ITALIC, UNDERLINE};
+        let attrs_of = |word: &str| {
+            let text = grid.text();
+            let row = text.lines().position(|l| l.trim() == word).unwrap_or_else(|| panic!("{word} in {text:?}"));
+            let col = text.lines().nth(row).unwrap().find(word).unwrap();
+            grid.cells[row * grid.cols + col].attrs
+        };
+        assert_eq!(attrs_of("Heading") & (BOLD | UNDERLINE), BOLD | UNDERLINE, "a heading");
+        assert_eq!(attrs_of("Lead") & (BOLD | UNDERLINE | ITALIC), BOLD, "bigger text");
+        assert_eq!(attrs_of("Plain words"), 0, "plain text");
+        assert_eq!(attrs_of("Small print") & ITALIC, ITALIC, "small print");
     }
 
     #[tokio::test(flavor = "current_thread")]
