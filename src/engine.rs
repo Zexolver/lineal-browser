@@ -1321,7 +1321,12 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
     let mut stack = vec![doc.root_node().id];
     while let Some(id) = stack.pop() {
         let Some(node) = doc.get_node(id) else { continue };
-        stack.extend(node.children.iter().copied());
+        // (In document order, so what is drawn over something comes after it.)
+        stack.extend(node.children.iter().rev().copied());
+        // (Only elements have styles and boxes; asking a text node for them panics.)
+        if !node.is_element() {
+            continue;
+        }
         let picture = tag(node) == Some("img");
         // A picture given as a CSS background, or an avatar (by its class, as sites name them:
         // its picture may be an SVG image, or an image of no size), with no text of its own.
@@ -1346,7 +1351,11 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
             && node.text_content().trim().is_empty()
             && node.final_layout().size.width >= 12.0
             && !inside_avatar();
-        if !picture && !((background_picture(node) || avatar) && textless()) {
+        let painted = background_picture(node);
+        // A small rounded box in a colour (a server without a picture, a folder, an app's icon
+        // button): cells can't round it, so it is made a square rather than a lumpy blob.
+        let fill = if picture || painted || avatar { None } else { rounded_fill(node) };
+        if !picture && !((painted || avatar) && textless()) && fill.is_none() {
             continue;
         }
         let size = node.final_layout().size;
@@ -1361,10 +1370,20 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
         if bottom <= 0.0 || top >= grid.map.end() || x0 >= grid.cols {
             continue;
         }
-        let (Some((y0, _)), Some((y1, _))) = (grid.map.locate(top.max(0.0)), grid.map.locate(bottom - 1.0)) else {
+        let (Some((y0, into)), Some((y1, out))) = (grid.map.locate(top.max(0.0)), grid.map.locate(bottom - 1.0)) else {
             continue;
         };
         let (rows, cols) = (y1 + 1 - y0, x1 - x0);
+        // The rows it fills (not one it only reaches the edge of).
+        let (t0, t1) =
+            (if into > 0.6 && y0 < y1 { y0 + 1 } else { y0 }, if out < 0.35 && y1 > y0 { y1 - 1 } else { y1 });
+        let (t0, t1) = if t0 <= t1 { (t0, t1) } else { (y0, y0) };
+        if let Some((rgb, alpha)) = fill {
+            let behind = grid.cells[t0 * grid.cols + x0].bg;
+            let tile = blend(rgb, behind, alpha);
+            tile_over(grid, x0..x1, t0..=t1, behind, tile);
+            continue;
+        }
         // What it stands for: its alt text, else the label of it or of what holds it (a server's
         // icon in a button labelled with the server's name).
         let label = |n: &blitz_dom::Node| {
@@ -1374,7 +1393,20 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
         };
         let mut alt = label(node).unwrap_or_default();
         let mut up = node.parent;
-        for _ in 0..6 {
+        // (One of a set, as the servers in a folder, the same element at the same size beside
+        // it: what the set is labelled with is not its name.)
+        let in_a_set = || {
+            let Some(parent) = node.parent.and_then(|p| doc.get_node(p)) else { return false };
+            let same = |n: &blitz_dom::Node| {
+                if !n.is_element() {
+                    return false;
+                }
+                let s = n.final_layout().size;
+                tag(n) == tag(node) && (s.width - size.width).abs() < 1.0 && (s.height - size.height).abs() < 1.0
+            };
+            parent.children.iter().filter(|&&c| doc.get_node(c).is_some_and(same)).count() > 1
+        };
+        for _ in 0..if in_a_set() { 0 } else { 6 } {
             if !alt.is_empty() {
                 break;
             }
@@ -1386,13 +1418,25 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
         // message: "Author, date: text"), else the name written after it (a user panel).
         if avatar && !picture {
             let mut up = node.parent;
-            let entry = (0..8).find_map(|_| {
-                let p = doc.get_node(up?)?;
-                up = p.parent;
-                let role = p.attr(blitz_dom::local_name!("role"))?;
-                matches!(role, "article" | "listitem" | "row" | "option" | "treeitem")
-                    .then(|| p.attr(blitz_dom::local_name!("aria-label")).map(str::to_owned))
-                    .flatten()
+            // (Apps often write it on the avatar: `data-user-name`, `data-…-username`.)
+            // (The name shown, not the handle, if it has both.)
+            let written = ["user-name", "username"].into_iter().find_map(|end| {
+                node.attrs().into_iter().flatten().find_map(|a| {
+                    let name = &*a.name.local;
+                    (name.starts_with("data-") && name.ends_with(end))
+                        .then(|| a.value.trim().to_owned())
+                        .filter(|v| !v.is_empty())
+                })
+            });
+            let entry = written.or_else(|| {
+                (0..8).find_map(|_| {
+                    let p = doc.get_node(up?)?;
+                    up = p.parent;
+                    let role = p.attr(blitz_dom::local_name!("role"))?;
+                    matches!(role, "article" | "listitem" | "row" | "option" | "treeitem")
+                        .then(|| p.attr(blitz_dom::local_name!("aria-label")).map(str::to_owned))
+                        .flatten()
+                })
             });
             if let Some(name) = entry.or_else(|| text_after(doc, id, 4)) {
                 alt = name;
@@ -1441,27 +1485,40 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
             }
             continue;
         }
-        // An avatar, an icon: its initials, on a tile a shade off what is behind it (as apps
-        // show a server or a person without a picture), or nothing if it stands for nothing.
-        if cols <= 6 && rows <= 3 {
-            let initials: String =
-                alt.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).collect();
-            if initials.is_empty() {
+        // An avatar, an icon: a square in a colour of its own (the same for the same person or
+        // server everywhere), with their initials, as apps show someone without a picture.
+        // Nothing if it stands for nothing, unless it is one of a set (a folder's servers).
+        if cols <= 10 && rows <= 5 {
+            let initials: String = alt
+                .split_whitespace()
+                .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
+                .take(if cols >= 3 { 2 } else { 1 })
+                .collect();
+            let key = if alt.is_empty() {
+                node.attr(blitz_dom::local_name!("src"))
+                    .or(node.attr(blitz_dom::local_name!("style")))
+                    .filter(|_| in_a_set())
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                alt.to_lowercase()
+            };
+            if key.is_empty() {
                 continue;
             }
-            let row = middle;
-            let width = initials.chars().count().max(2).min(cols.max(2));
-            let start = (x0 + cols.saturating_sub(width) / 2).min(grid.cols.saturating_sub(width));
-            let behind = grid.cells[row * grid.cols + start].bg;
-            let tile =
-                behind.map(|c| if luminance(behind) > 128 { c.saturating_sub(24) } else { c.saturating_add(30) });
-            for i in 0..width {
-                let cell = &mut grid.cells[row * grid.cols + start + i];
-                if free(cell) {
-                    let ch = initials.chars().nth(i).unwrap_or(' ');
+            let behind = grid.cells[t0 * grid.cols + x0].bg;
+            let tile = tile_color(&key);
+            tile_over(grid, x0..x1, t0..=t1, behind, tile);
+            let row = middle.clamp(t0, t1);
+            let width = initials.chars().count();
+            let start = x0 + cols.saturating_sub(width) / 2;
+            for (i, ch) in initials.chars().enumerate() {
+                if let Some(cell) = grid.cells.get_mut(row * grid.cols + start + i)
+                    && start + i < grid.cols
+                {
                     *cell = crate::paint::Cell {
-                        ch,
-                        fg: text_color(tile),
+                        ch: ch.to_uppercase().next().unwrap_or(ch),
+                        fg: if luminance(tile) > 150 { [20, 20, 24] } else { [255, 255, 255] },
                         bg: tile,
                         attrs: crate::paint::attr::BOLD,
                         marks: [0; crate::paint::MARKS],
@@ -1541,6 +1598,87 @@ fn text_after(doc: &BaseDocument, id: blitz_dom::NodeId, levels: usize) -> Optio
         at = doc.get_node(ancestor)?.parent;
     }
     None
+}
+
+/// A small rounded box filled with a colour: the colour and how opaque it is.
+fn rounded_fill(node: &blitz_dom::Node) -> Option<([u8; 3], f32)> {
+    use blitz_dom::util::ToColorColor as _;
+    let s = node.primary_styles()?;
+    let size = node.final_layout().size;
+    let (w, h) = (size.width, size.height);
+    if !(16.0..=72.0).contains(&w) || !(16.0..=72.0).contains(&h) || !(0.6..=1.7).contains(&(w / h)) {
+        return None;
+    }
+    let radius =
+        s.get_border().border_top_left_radius.0.width.0.resolve(style::values::computed::CSSPixelLength::new(w));
+    if radius.px() < w.min(h) * 0.15 {
+        return None;
+    }
+    let c = s.get_background().background_color.resolve_to_absolute(&s.clone_color()).as_color_color().to_rgba8();
+    let rgb = [c.r, c.g, c.b];
+    let alpha = c.a as f32 / 255.0;
+    // A faint tint of a colour (a folder's): strong enough to be seen in cells.
+    let colourful = rgb.iter().max().unwrap_or(&0) - rgb.iter().min().unwrap_or(&0) >= 60;
+    match alpha {
+        a if a >= 0.5 => Some((rgb, a)),
+        a if a >= 0.1 && colourful => Some((rgb, 0.45)),
+        _ => None,
+    }
+}
+
+/// `rgb` at `alpha` over `under`.
+fn blend(rgb: [u8; 3], under: [u8; 3], alpha: f32) -> [u8; 3] {
+    std::array::from_fn(|i| (rgb[i] as f32 * alpha + under[i] as f32 * (1.0 - alpha)).round() as u8)
+}
+
+/// The colour of the square standing for someone or something without a picture: one of a
+/// few that white letters read well on, the same for the same name.
+fn tile_color(key: &str) -> [u8; 3] {
+    const COLOURS: [[u8; 3]; 10] = [
+        [88, 101, 242],
+        [59, 150, 90],
+        [200, 64, 70],
+        [196, 128, 24],
+        [186, 64, 136],
+        [26, 140, 128],
+        [136, 84, 184],
+        [44, 120, 180],
+        [190, 96, 40],
+        [96, 120, 136],
+    ];
+    let hash = key.bytes().fold(2_166_136_261_u32, |h, b| (h ^ b as u32).wrapping_mul(16_777_619));
+    COLOURS[hash as usize % COLOURS.len()]
+}
+
+/// Makes the cells of an icon a square of `tile`: what shows the page behind it (`behind`, the
+/// round corners a blob of cells leaves) and outlines become `tile`; what is drawn on it stays.
+fn tile_over(
+    grid: &mut Grid,
+    cols: std::ops::Range<usize>,
+    rows: std::ops::RangeInclusive<usize>,
+    behind: [u8; 3],
+    tile: [u8; 3],
+) {
+    let near = |a: [u8; 3], b: [u8; 3]| (0..3).all(|i| a[i].abs_diff(b[i]) <= 8);
+    for row in rows.filter(|&r| r < grid.rows) {
+        for col in cols.clone().filter(|&c| c < grid.cols) {
+            let cell = &mut grid.cells[row * grid.cols + col];
+            if ('\u{2500}'..='\u{257f}').contains(&cell.ch) {
+                cell.ch = ' '; // a line drawn round it
+            }
+            if near(cell.bg, behind) {
+                cell.bg = tile;
+            }
+            if matches!(cell.ch, '▀' | '▄') {
+                if near(cell.fg, behind) {
+                    cell.fg = tile;
+                }
+                if cell.fg == cell.bg {
+                    cell.ch = ' ';
+                }
+            }
+        }
+    }
 }
 
 /// Whether an element's background is a picture (which isn't fetched: see `image_placeholders`).
