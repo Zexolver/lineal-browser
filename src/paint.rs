@@ -40,29 +40,33 @@ pub struct Cell {
     pub fg: [u8; 3],
     pub bg: [u8; 3],
     pub attrs: u8,
-    /// Up to two combining marks (accents, vowel signs) that sit on `ch`; 0 = none.
-    pub marks: [u16; 2],
+    /// What follows `ch` in the same cell, 0 = nothing: combining marks (accents, vowel signs)
+    /// and the rest of an emoji sequence (joiners, skin tones, the emoji they join).
+    pub marks: [u32; MARKS],
 }
+
+/// How many code points can follow a cell's character in it (a family emoji has six).
+pub const MARKS: usize = 7;
 
 impl Cell {
     /// What the terminal should print in this cell: the character plus its combining marks.
     pub fn symbol(&self) -> String {
         let mut s = String::from(self.ch);
-        s.extend(self.marks.iter().filter(|&&m| m != 0).filter_map(|&m| char::from_u32(m as u32)));
+        s.extend(self.marks.iter().filter(|&&m| m != 0).filter_map(|&m| char::from_u32(m)));
         s
     }
 
-    /// Adds a combining mark if there is room (marks outside the BMP are dropped).
-    fn add_mark(&mut self, mark: char) {
-        if let (Ok(m), Some(slot)) = (u16::try_from(mark as u32), self.marks.iter_mut().find(|m| **m == 0)) {
-            *slot = m;
+    /// Adds a mark (or the next part of an emoji sequence) if there is room.
+    pub(crate) fn add_mark(&mut self, mark: char) {
+        if let Some(slot) = self.marks.iter_mut().find(|m| **m == 0) {
+            *slot = mark as u32;
         }
     }
 }
 
 impl Default for Cell {
     fn default() -> Self {
-        Cell { ch: ' ', fg: [0, 0, 0], bg: [255, 255, 255], attrs: 0, marks: [0; 2] }
+        Cell { ch: ' ', fg: [0, 0, 0], bg: [255, 255, 255], attrs: 0, marks: [0; MARKS] }
     }
 }
 
@@ -78,7 +82,7 @@ impl Grid {
     /// An empty white page of this size (what is shown if painting failed).
     pub fn blank(cols: usize, rows: usize) -> Grid {
         let (map, _) = RowMap::new(&[], rows, rows as f64 * CELL_H);
-        let cell = Cell { ch: ' ', fg: [0, 0, 0], bg: [255, 255, 255], attrs: 0, marks: [0; 2] };
+        let cell = Cell { ch: ' ', fg: [0, 0, 0], bg: [255, 255, 255], attrs: 0, marks: [0; MARKS] };
         Grid { cols, rows, cells: vec![cell; cols * rows], map }
     }
 
@@ -156,6 +160,8 @@ struct Line {
     /// An edge of a box (a stroked rectangle): drawn with line-drawing characters that join up
     /// at corners and crossings, so tables and framed boxes come out as outlines.
     boxed: bool,
+    /// The edge of a round shape: its corners are drawn rounded (╭ ╮ ╰ ╯).
+    round: bool,
 }
 
 /// Per-font info: glyph id -> char, and whether the face is bold.
@@ -218,8 +224,28 @@ impl TermScene<'_> {
             }
         };
         let r = transform.transform_rect_bbox(rect);
-        if r.width() > CELL_W * 6.0 || r.height() > CELL_H * 3.0 || r.width() < 3.0 || r.height() < 3.0 {
+        if r.width() < 3.0 || r.height() < 3.0 {
             return false;
+        }
+        if r.width() > CELL_W * 6.0 || r.height() > CELL_H * 3.0 {
+            // A bigger disc (an icon's backdrop, a large avatar): its outline, rounded, rather
+            // than a lumpy blob; a long round-ended bar or button is left as it is.
+            let aspect = r.width() / r.height();
+            if !(0.6..=1.7).contains(&aspect) || r.width() > CELL_W * 24.0 {
+                return false;
+            }
+            let clip = self.clip();
+            let rgb = [rgba.r, rgba.g, rgba.b];
+            let (x0, x1, y0, y1) = (r.x0.max(clip.x0), r.x1.min(clip.x1), r.y0.max(clip.y0), r.y1.min(clip.y1));
+            if x0 < x1 && y0 < y1 {
+                for y in [r.y0 + 1.0, r.y1 - 1.0] {
+                    self.hlines.push(Line { from: x0, to: x1, at: y, rgb, boxed: true, round: true });
+                }
+                for x in [r.x0 + 1.0, r.x1 - 1.0] {
+                    self.vlines.push(Line { from: y0, to: y1, at: x, rgb, boxed: true, round: true });
+                }
+            }
+            return true;
         }
         let (cx, cy) = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
         if !self.clip().contains(kurbo::Point::new(cx, cy)) {
@@ -299,12 +325,12 @@ impl TermScene<'_> {
         }
         for y in [r.y0, r.y1] {
             if y >= clip.y0 && y <= clip.y1 {
-                self.hlines.push(Line { from: x0, to: x1, at: y, rgb, boxed: true });
+                self.hlines.push(Line { from: x0, to: x1, at: y, rgb, boxed: true, round: false });
             }
         }
         for x in [r.x0, r.x1] {
             if x >= clip.x0 && x <= clip.x1 {
-                self.vlines.push(Line { from: y0, to: y1, at: x, rgb, boxed: true });
+                self.vlines.push(Line { from: y0, to: y1, at: x, rgb, boxed: true, round: false });
             }
         }
         true
@@ -327,10 +353,10 @@ impl TermScene<'_> {
         }
         let rgb = [c.r, c.g, c.b];
         if b.height() <= THIN && b.width() >= CELL_W * 0.75 {
-            self.hlines.push(Line { from: b.x0, to: b.x1, at: (b.y0 + b.y1) / 2.0, rgb, boxed: false });
+            self.hlines.push(Line { from: b.x0, to: b.x1, at: (b.y0 + b.y1) / 2.0, rgb, boxed: false, round: false });
             true
         } else if b.width() <= THIN && b.height() >= CELL_H * 0.4 {
-            self.vlines.push(Line { from: b.y0, to: b.y1, at: (b.x0 + b.x1) / 2.0, rgb, boxed: false });
+            self.vlines.push(Line { from: b.y0, to: b.y1, at: (b.x0 + b.x1) / 2.0, rgb, boxed: false, round: false });
             true
         } else {
             false
@@ -694,9 +720,9 @@ fn compose(cols: usize, rows: usize, canvas: &Canvas, mut text: Vec<Text>, hline
             let (x0, x1) = ((col as f64 * CELL_W) as usize, ((col + 1) as f64 * CELL_W) as usize);
             let (top, bottom) = (canvas.sample(x0, y0, x1, ym), canvas.sample(x0, ym, x1, y1));
             cells.push(if distance(top, bottom) < 24 {
-                Cell { ch: ' ', fg: top, bg: canvas.sample(x0, y0, x1, y1), attrs: 0, marks: [0; 2] }
+                Cell { ch: ' ', fg: top, bg: canvas.sample(x0, y0, x1, y1), attrs: 0, marks: [0; MARKS] }
             } else {
-                Cell { ch: '▀', fg: top, bg: bottom, attrs: 0, marks: [0; 2] }
+                Cell { ch: '▀', fg: top, bg: bottom, attrs: 0, marks: [0; MARKS] }
             });
         }
     }
@@ -717,8 +743,25 @@ fn compose(cols: usize, rows: usize, canvas: &Canvas, mut text: Vec<Text>, hline
     // glyph came from.
     let mut last_of: HashMap<u32, (usize, usize, usize)> = HashMap::new();
     let mut owner: Vec<u32> = vec![u32::MAX; cols * rows];
+    // Whether each run's last glyph was a joiner (the next one joins it).
+    let mut joined: HashMap<u32, bool> = HashMap::new();
     for (i, &(row, x, t)) in placed.iter().enumerate() {
         let last = last_of.get(&t.run).copied();
+        // The parts of an emoji sequence after its first (a joiner and what it joins, a variation
+        // selector, a skin tone, a keycap, a flag's tags) go in the first's cell, so the terminal
+        // gets the whole sequence to draw as one emoji.
+        let joins =
+            |c: char| matches!(c as u32, 0x200D | 0xFE0E | 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F);
+        if (joins(t.ch) || joined.get(&t.run).is_some_and(|&j| j))
+            && let Some((r, c, _)) = last
+            && r == row
+            && cells[r * cols + c].ch != ' '
+        {
+            cells[r * cols + c].add_mark(t.ch);
+            joined.insert(t.run, t.ch == '\u{200d}');
+            continue;
+        }
+        joined.insert(t.run, false);
         // Invisible characters take no cell. The shaper leaves a zero-width space glyph in their
         // place, which shows up here as a space sharing its position with the next glyph.
         let shares_x = placed.get(i + 1).is_some_and(|&(r, nx, _)| r == row && (nx - x).abs() < 0.5);
@@ -763,7 +806,7 @@ fn compose(cols: usize, rows: usize, canvas: &Canvas, mut text: Vec<Text>, hline
         let (x0, x1) = ((col as f64 * CELL_W) as usize, ((col + 1) as f64 * CELL_W) as usize);
         let qx = (x1 - x0) / 4;
         let bg = canvas.sample(x0 + qx, t.baseline - 9.0, x1 - qx, t.baseline - 1.0);
-        cells[row * cols + col] = Cell { ch: t.ch, fg: t.rgb, bg, attrs: t.attrs, marks: [0; 2] };
+        cells[row * cols + col] = Cell { ch: t.ch, fg: t.rgb, bg, attrs: t.attrs, marks: [0; MARKS] };
     }
     let mut grid = Grid { cols, rows, cells, map };
     draw_lines(&mut grid, hlines, vlines);
@@ -779,7 +822,7 @@ fn is_text(c: &Cell) -> bool {
 }
 
 fn is_box_char(c: char) -> bool {
-    matches!(c, '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼')
+    matches!(c, '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '╭' | '╮' | '╰' | '╯')
 }
 
 /// The edges of boxes, as line-drawing characters that meet in corners and crossings: each
@@ -790,6 +833,8 @@ fn draw_box_lines(grid: &mut Grid, hlines: &[Line], vlines: &[Line]) {
     // For each cell: a line running across it, or down it (with that line's colour).
     let mut across: Vec<Option<[u8; 3]>> = vec![None; cols * rows];
     let mut down: Vec<Option<[u8; 3]>> = vec![None; cols * rows];
+    // Cells on the outline of a round shape (their corners are drawn rounded).
+    let mut rounded = vec![false; cols * rows];
     let col_of = |x: f64| (x / CELL_W).floor();
     for l in hlines.iter().filter(|l| l.boxed) {
         let Some((row, _)) = grid.map.locate(l.at) else { continue };
@@ -801,6 +846,7 @@ fn draw_box_lines(grid: &mut Grid, hlines: &[Line], vlines: &[Line]) {
         }
         for c in c0..=c1 {
             across[row * cols + c] = Some(l.rgb);
+            rounded[row * cols + c] |= l.round;
         }
     }
     for l in vlines.iter().filter(|l| l.boxed) {
@@ -812,6 +858,7 @@ fn draw_box_lines(grid: &mut Grid, hlines: &[Line], vlines: &[Line]) {
         let (Some((r0, _)), Some((r1, _))) = (grid.map.locate(l.from), grid.map.locate(l.to)) else { continue };
         for r in r0..=r1.min(rows - 1) {
             down[r * cols + col] = Some(l.rgb);
+            rounded[r * cols + col] |= l.round;
         }
     }
     for row in 0..rows {
@@ -846,6 +893,13 @@ fn draw_box_lines(grid: &mut Grid, hlines: &[Line], vlines: &[Line]) {
                         '│'
                     }
                 }
+            };
+            let ch = match (ch, rounded[i]) {
+                ('┌', true) => '╭',
+                ('┐', true) => '╮',
+                ('└', true) => '╰',
+                ('┘', true) => '╯',
+                (ch, _) => ch,
             };
             let cell = &mut grid.cells[i];
             cell.ch = ch;

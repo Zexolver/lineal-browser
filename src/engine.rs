@@ -1323,13 +1323,30 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
         let Some(node) = doc.get_node(id) else { continue };
         stack.extend(node.children.iter().copied());
         let picture = tag(node) == Some("img");
-        if !picture
-            && !(background_picture(node)
-                && node
-                    .children
-                    .iter()
-                    .all(|&c| doc.get_node(c).is_none_or(|c| !c.is_text_node() || c.text_content().trim().is_empty())))
-        {
+        // A picture given as a CSS background, or an avatar (by its class, as sites name them:
+        // its picture may be an SVG image, or an image of no size), with no text of its own.
+        let textless = || {
+            node.children
+                .iter()
+                .all(|&c| doc.get_node(c).is_none_or(|c| !c.is_text_node() || c.text_content().trim().is_empty()))
+        };
+        let avatar_class = |n: &blitz_dom::Node| {
+            n.attr(blitz_dom::local_name!("class")).is_some_and(|c| c.to_ascii_lowercase().contains("avatar"))
+        };
+        // (One tile an avatar: not again for the parts of it, nor its status dot.)
+        let inside_avatar = || {
+            let mut up = node.parent;
+            (0..4).any(|_| {
+                let Some(p) = up.and_then(|p| doc.get_node(p)) else { return false };
+                up = p.parent;
+                avatar_class(p)
+            })
+        };
+        let avatar = avatar_class(node)
+            && node.text_content().trim().is_empty()
+            && node.final_layout().size.width >= 12.0
+            && !inside_avatar();
+        if !picture && !((background_picture(node) || avatar) && textless()) {
             continue;
         }
         let size = node.final_layout().size;
@@ -1357,13 +1374,29 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
         };
         let mut alt = label(node).unwrap_or_default();
         let mut up = node.parent;
-        for _ in 0..4 {
+        for _ in 0..6 {
             if !alt.is_empty() {
                 break;
             }
             let Some(parent) = up.and_then(|p| doc.get_node(p)) else { break };
             alt = parent.attr(blitz_dom::local_name!("aria-label")).map(str::trim).unwrap_or("").to_owned();
             up = parent.parent;
+        }
+        // An avatar stands for a person: the one the entry it is in is labelled with (a chat
+        // message: "Author, date: text"), else the name written after it (a user panel).
+        if avatar && !picture {
+            let mut up = node.parent;
+            let entry = (0..8).find_map(|_| {
+                let p = doc.get_node(up?)?;
+                up = p.parent;
+                let role = p.attr(blitz_dom::local_name!("role"))?;
+                matches!(role, "article" | "listitem" | "row" | "option" | "treeitem")
+                    .then(|| p.attr(blitz_dom::local_name!("aria-label")).map(str::to_owned))
+                    .flatten()
+            });
+            if let Some(name) = entry.or_else(|| text_after(doc, id, 4)) {
+                alt = name;
+            }
         }
         // ("Test Guild, selected": the name is before the comma.)
         if !picture && let Some((name, _)) = alt.split_once(',') {
@@ -1382,20 +1415,28 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
             let row = middle;
             let room = if emoji { cols.max(2) } else { cols };
             let mut col = x0;
+            let (mut glue, mut prev): (bool, Option<usize>) = (false, None);
             for ch in alt.chars().filter(|&c| emoji || c != ':') {
                 let w = crate::idfont::cells(ch) as usize;
+                if w == 0 || glue {
+                    // A joiner, a skin tone, a variation selector, or what a joiner joins: part
+                    // of the emoji before it.
+                    if let Some(at) = prev {
+                        grid.cells[row * grid.cols + at].add_mark(ch);
+                    }
+                    glue = ch == '\u{200d}';
+                    continue;
+                }
                 if col + w > x0 + room || col + w > grid.cols {
                     break;
                 }
                 let cell = &mut grid.cells[row * grid.cols + col];
-                if !free(cell) && w > 0 {
+                if !free(cell) {
                     break;
                 }
-                if w == 0 {
-                    continue; // a joiner or variation selector: nothing a terminal shows
-                }
                 let bg = cell.bg;
-                *cell = crate::paint::Cell { ch, fg: text_color(bg), bg, attrs: 0, marks: [0; 2] };
+                *cell = crate::paint::Cell { ch, fg: text_color(bg), bg, attrs: 0, marks: [0; crate::paint::MARKS] };
+                prev = Some(col);
                 col += w;
             }
             continue;
@@ -1423,7 +1464,7 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
                         fg: text_color(tile),
                         bg: tile,
                         attrs: crate::paint::attr::BOLD,
-                        marks: [0; 2],
+                        marks: [0; crate::paint::MARKS],
                     };
                 }
             }
@@ -1440,7 +1481,13 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
             for col in x0..x1 {
                 let cell = &mut grid.cells[row * grid.cols + col];
                 if free(cell) {
-                    *cell = crate::paint::Cell { ch: ' ', fg: text_color(bg), bg, attrs: 0, marks: [0; 2] };
+                    *cell = crate::paint::Cell {
+                        ch: ' ',
+                        fg: text_color(bg),
+                        bg,
+                        attrs: 0,
+                        marks: [0; crate::paint::MARKS],
+                    };
                 }
             }
         }
@@ -1454,6 +1501,46 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
             }
         }
     }
+}
+
+/// The first text after node `id` (in document order) within its ancestors, up to `levels` up.
+fn text_after(doc: &BaseDocument, id: blitz_dom::NodeId, levels: usize) -> Option<String> {
+    let mut at = doc.get_node(id)?.parent;
+    for _ in 0..levels {
+        let ancestor = at?;
+        // Walk the ancestor's subtree in order, looking only once past the node.
+        let mut passed = false;
+        let mut stack = vec![ancestor];
+        while let Some(n) = stack.pop() {
+            if n == id {
+                passed = true;
+                continue;
+            }
+            let node = doc.get_node(n)?;
+            // (Text that takes no room, kept for screen readers, isn't what is beside it.)
+            let shown = || {
+                node.parent.and_then(|p| doc.get_node(p)).is_some_and(|p| {
+                    let size = p.final_layout().size;
+                    size.width >= 2.0 && size.height >= 2.0
+                })
+            };
+            if passed && node.is_text_node() && shown() {
+                let text = node.text_content();
+                let text = text.trim();
+                // (Not a time or a date: "7:01 AM", "12/8/2026".)
+                let dated = text.chars().any(|c| c.is_ascii_digit()) && text.contains([':', '/']);
+                if text.chars().any(char::is_alphabetic) && !dated {
+                    return Some(text.to_owned());
+                }
+            }
+            if matches!(tag(node), Some("script" | "style")) {
+                continue;
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        at = doc.get_node(ancestor)?.parent;
+    }
+    None
 }
 
 /// Whether an element's background is a picture (which isn't fetched: see `image_placeholders`).
@@ -2277,8 +2364,9 @@ mod unicode_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn invisible_characters_leave_no_gap() {
         // heart + variation selector, thumbs-up + skin tone, family joined by zero-width joiners
+        // (the skin tone goes with the thumb, in its cell; the shaper drops the joiner)
         let g = grid("<p>a❤\u{fe0f}b👍\u{1f3fd}c👨\u{200d}👩d</p>");
-        assert_eq!(g.text().trim(), "a❤b👍c👨👩d");
+        assert_eq!(g.text().trim(), "a❤b👍\u{1f3fd}c👨👩d");
         let a = col_of(&g, 'a');
         assert_eq!(col_of(&g, 'b'), a + 2);
         assert_eq!(col_of(&g, 'c'), a + 5);
