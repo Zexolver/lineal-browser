@@ -463,22 +463,47 @@ fn rebreak_text(doc: &mut BaseDocument) {
 /// is no more.
 fn rebuild_text_of_gone_nodes(doc: &mut BaseDocument) {
     let tree = doc.tree();
-    let gone: Vec<blitz_dom::NodeId> = tree
+    // Each such element, with which gone nodes its text names.
+    let gone: Vec<(blitz_dom::NodeId, u64)> = tree
         .iter()
-        .filter(|(_, n)| {
-            n.element_data()
-                .and_then(|e| e.inline_layout_data.as_ref())
-                .is_some_and(|t| t.layout.styles().iter().any(|s| !tree.contains_key(s.brush.id)))
+        .filter_map(|(id, n)| {
+            let text = n.element_data()?.inline_layout_data.as_ref()?;
+            let mut missing: Vec<_> =
+                text.layout.styles().iter().map(|s| s.brush.id).filter(|b| !tree.contains_key(*b)).collect();
+            if missing.is_empty() {
+                return None;
+            }
+            missing.dedup();
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            missing.hash(&mut hash);
+            Some((id, hash.finish()))
         })
-        .map(|(id, _)| id)
         .collect();
     let all = style::selector_parser::RestyleDamage::from_bits_retain(0b0111_1111);
-    for id in gone {
-        if let Some(node) = doc.get_node_mut(id) {
-            node.insert_damage(all);
-            node.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree());
+    TEXT_OF_GONE_NODES.with_borrow_mut(|asked| {
+        if asked.len() > 10_000 {
+            asked.clear();
         }
-    }
+        for (id, which) in gone {
+            // Asked once for each time it goes stale: what Blitz doesn't build again then, it
+            // never will (an `svg`'s text), and asking on every layout made each cost about eight
+            // times as much (167 of them on Fluxer). Such text stays as it is: dropping it loses
+            // text that is drawn.
+            if asked.insert((id, which))
+                && let Some(node) = doc.get_node_mut(id)
+            {
+                node.insert_damage(all);
+                node.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree());
+            }
+        }
+    });
+}
+
+thread_local! {
+    /// Elements [`rebuild_text_of_gone_nodes`] asked to be built again, with which gone nodes
+    /// their text named.
+    static TEXT_OF_GONE_NODES: std::cell::RefCell<std::collections::HashSet<(blitz_dom::NodeId, u64)>> = Default::default();
 }
 
 /// Whether an element is a block box in normal flow (not floated or taken out of it).
