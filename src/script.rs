@@ -438,7 +438,9 @@ impl js::Host for PageHost<'_> {
                 let coord =
                     |i: usize| args.get(i).and_then(Value::num).filter(|n| n.is_finite()).unwrap_or(-1.0) as f32;
                 self.fresh_layout();
-                node_value(self.doc.element_from_point(coord(0), coord(1)))
+                let (x, y) = (coord(0), coord(1));
+                // (Blitz's hit test has panicked on stale text: that must not take the page down.)
+                node_value(crate::js::contain_traced(|| self.doc.element_from_point(x, y)).ok().flatten())
             }
             op::RECT => {
                 let id = id_arg(args, 0)?;

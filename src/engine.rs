@@ -222,11 +222,21 @@ impl Engine {
 pub(crate) fn resolve(doc: &mut BaseDocument) {
     static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let leap = || CLOCK.fetch_add(1, Ordering::Relaxed) as f64 * 1.0e6;
-    doc.resolve(leap());
+    // Blitz finds what is under the pointer at the end of each layout, in the text it laid out
+    // before: text laid out from nodes that are gone since makes it panic (a user's Lineal did,
+    // at start); such text is built again first.
+    rebuild_text_of_gone_nodes(doc);
+    // And whatever Blitz still panics on costs this layout, not the browser.
+    let guarded = |doc: &mut BaseDocument| {
+        if let Err(report) = crate::js::contain_traced(|| doc.resolve(leap())) {
+            crate::crash_log(&format!("{} (laying out)\n{report}", doc.base_url()));
+        }
+    };
+    guarded(doc);
     if doc.is_animating() {
-        doc.resolve(leap());
+        guarded(doc);
     }
-    relayout_stale_text(doc, |doc| doc.resolve(leap()));
+    relayout_stale_text(doc, guarded);
     rebreak_text(doc);
     fix_containing_blocks(doc);
     hide_clipped_away(doc);
@@ -441,6 +451,28 @@ fn rebreak_text(doc: &mut BaseDocument) {
                 node.final_layout_mut().location.x += dx;
                 node.final_layout_mut().location.y += dy;
             }
+        }
+    }
+}
+
+/// Marks for building again (boxes and text) every element whose text layout names a node that
+/// is no more.
+fn rebuild_text_of_gone_nodes(doc: &mut BaseDocument) {
+    let tree = doc.tree();
+    let gone: Vec<blitz_dom::NodeId> = tree
+        .iter()
+        .filter(|(_, n)| {
+            n.element_data()
+                .and_then(|e| e.inline_layout_data.as_ref())
+                .is_some_and(|t| t.layout.styles().iter().any(|s| !tree.contains_key(s.brush.id)))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let all = style::selector_parser::RestyleDamage::from_bits_retain(0b0111_1111);
+    for id in gone {
+        if let Some(node) = doc.get_node_mut(id) {
+            node.insert_damage(all);
+            node.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree());
         }
     }
 }
@@ -868,7 +900,16 @@ impl Page {
     pub fn paint(&mut self) -> Grid {
         self.update();
         let doc: &mut BaseDocument = &mut self.doc;
-        let mut grid = self.painter.paint(doc, self.cols, self.rows);
+        let painter = &mut self.painter;
+        let (cols, rows) = (self.cols, self.rows);
+        let mut grid = match crate::js::contain_traced(|| painter.paint(doc, cols, rows)) {
+            Ok(grid) => grid,
+            Err(report) => {
+                crate::crash_log(&format!("{} (painting)\n{report}", self.doc.base_url()));
+                self.bugs += 1;
+                crate::paint::Grid::blank(cols, rows)
+            }
+        };
         image_placeholders(&self.doc, &mut grid);
         field_placeholders(&self.doc, &mut grid);
         if let Some(caret) = self.script.as_ref().and_then(|s| s.caret()) {

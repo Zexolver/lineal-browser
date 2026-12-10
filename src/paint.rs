@@ -75,6 +75,13 @@ pub struct Grid {
 }
 
 impl Grid {
+    /// An empty white page of this size (what is shown if painting failed).
+    pub fn blank(cols: usize, rows: usize) -> Grid {
+        let (map, _) = RowMap::new(&[], rows, rows as f64 * CELL_H);
+        let cell = Cell { ch: ' ', fg: [0, 0, 0], bg: [255, 255, 255], attrs: 0, marks: [0; 2] };
+        Grid { cols, rows, cells: vec![cell; cols * rows], map }
+    }
+
     pub fn get(&self, col: usize, row: usize) -> &Cell {
         &self.cells[row * self.cols + col]
     }
