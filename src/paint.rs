@@ -134,6 +134,9 @@ struct Text {
     attrs: u8,
     /// Baseline position (CSS px).
     baseline: f64,
+    /// Which run of glyphs it came in, in paint order: where two runs fall on the same cells, the
+    /// later one (painted on top) wins.
+    run: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -158,23 +161,67 @@ struct TermScene<'a> {
     text: Vec<Text>,
     hlines: Vec<Line>,
     vlines: Vec<Line>,
+    /// Runs of glyphs painted so far (see [`Text::run`]).
+    runs: u32,
     clips: Vec<Rect>,
+    /// The opacity of each layer pushed (multiplied through): what is painted in a layer at
+    /// opacity 0 (a menu or dialog faded out) is not seen.
+    alphas: Vec<f32>,
     fonts: &'a mut HashMap<(u64, u32), FontInfo>,
 }
 
 impl TermScene<'_> {
+    fn alpha(&self) -> f32 {
+        self.alphas.last().copied().unwrap_or(1.0)
+    }
+
     fn clip(&self) -> Rect {
         self.clips.last().copied().unwrap_or(Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX))
     }
 
     /// Records thin solid lines; returns false if the shape should be rasterized instead.
+    /// An opaque box painted over text and lines hides them, as it does in a browser (a popup,
+    /// a tooltip, a panel sliding over another): without this they showed through, jumbled with
+    /// the box's own text.
+    fn cover(&mut self, transform: Affine, paint: &PaintRef<'_>, shape: &impl Shape) {
+        let Paint::Solid(color) = paint else { return };
+        let c = transform.as_coeffs();
+        if color.to_rgba8().a < 250 || self.alpha() < 0.98 || c[1] != 0.0 || c[2] != 0.0 {
+            return;
+        }
+        // A box (Blitz gives rounded ones as paths): a shape that fills its bounding box.
+        let rect = match (shape.as_rect(), shape.as_rounded_rect()) {
+            (Some(r), _) => r,
+            (None, Some(rr)) => rr.rect(),
+            _ => {
+                // (Not a frame with a hole, or a shape without bounds: shadows are drawn so.)
+                let (b, area) = (shape.bounding_box(), shape.area().abs());
+                if !b.area().is_finite() || !area.is_finite() || b.area() <= 0.0 || area < b.area() * 0.85 {
+                    return;
+                }
+                b
+            }
+        };
+        if !rect.area().is_finite() {
+            return;
+        }
+        let r = transform.transform_rect_bbox(rect).intersect(self.clip());
+        if r.width() < CELL_W || r.height() < CELL_H * 0.75 {
+            return;
+        }
+        let inside = |x: f64, y: f64| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1;
+        self.text.retain(|t| !inside(t.x + CELL_W / 2.0, t.baseline - CELL_H / 3.0));
+        self.hlines.retain(|l| !(inside(l.from + 1.0, l.at) && inside(l.to - 1.0, l.at)));
+        self.vlines.retain(|l| !(inside(l.at, l.from + 1.0) && inside(l.at, l.to - 1.0)));
+    }
+
     /// A thin border around a box (how Blitz draws a uniform one: one stroked rectangle, maybe
     /// slightly rounded) becomes its four edges as box lines.
     fn box_outline(&mut self, transform: Affine, paint: &PaintRef<'_>, shape: &impl Shape) -> bool {
         let Paint::Solid(color) = paint else { return false };
         let c = color.to_rgba8();
         let c_ = transform.as_coeffs();
-        if c.a < 40 || c_[1] != 0.0 || c_[2] != 0.0 {
+        if (c.a as f32) * self.alpha() < 40.0 || c_[1] != 0.0 || c_[2] != 0.0 {
             return false;
         }
         let rect = match (shape.as_rect(), shape.as_rounded_rect()) {
@@ -214,7 +261,7 @@ impl TermScene<'_> {
     fn thin_line(&mut self, transform: Affine, paint: &PaintRef<'_>, shape: &impl Shape, stroke_w: f64) -> bool {
         let Paint::Solid(color) = paint else { return false };
         let c = color.to_rgba8();
-        if c.a < 40 {
+        if (c.a as f32) * self.alpha() < 40.0 {
             return true; // nearly invisible: drop it
         }
         // Only axis-aligned shapes keep their shape under a bounding box.
@@ -248,6 +295,7 @@ impl PaintScene for TermScene<'_> {
         self.hlines.clear();
         self.vlines.clear();
         self.clips.clear();
+        self.alphas.clear();
     }
 
     fn push_layer(
@@ -261,17 +309,20 @@ impl PaintScene for TermScene<'_> {
     ) {
         let r = transform.transform_rect_bbox(clip.bounding_box()).intersect(self.clip());
         self.clips.push(r);
+        self.alphas.push(self.alpha() * alpha);
         self.raster.push_layer(blend, alpha, transform, clip, filter, backdrop_filter);
     }
 
     fn push_clip_layer(&mut self, transform: Affine, clip: &impl Shape) {
         let r = transform.transform_rect_bbox(clip.bounding_box()).intersect(self.clip());
         self.clips.push(r);
+        self.alphas.push(self.alpha());
         self.raster.push_clip_layer(transform, clip);
     }
 
     fn pop_layer(&mut self) {
         self.clips.pop();
+        self.alphas.pop();
         self.raster.pop_layer();
     }
 
@@ -305,6 +356,9 @@ impl PaintScene for TermScene<'_> {
         if self.thin_line(transform, &brush, shape, 0.0) {
             return;
         }
+        if matches!(style, Fill::NonZero) {
+            self.cover(transform, &brush, shape);
+        }
         self.raster.fill(style, transform, brush, brush_transform, shape);
     }
 
@@ -325,13 +379,14 @@ impl PaintScene for TermScene<'_> {
         let rgb = match brush.into() {
             Paint::Solid(c) => {
                 let c = c.to_rgba8();
-                if c.a < 30 || brush_alpha < 0.1 {
+                if c.a < 30 || brush_alpha * self.alpha() < 0.1 {
                     return; // invisible text
                 }
                 [c.r, c.g, c.b]
             }
             _ => [0, 0, 0],
         };
+        self.runs += 1;
         let clip = self.clip();
         let blob = font.data.id();
         let (map, bold) = self.fonts.entry((blob, font.index)).or_insert_with(|| font_info(font));
@@ -359,7 +414,7 @@ impl PaintScene for TermScene<'_> {
                 None => map.get(&g.id).copied(),
             }
             .unwrap_or('\u{fffd}');
-            self.text.push(Text { x: p.x, ch, rgb, attrs, baseline: p.y });
+            self.text.push(Text { x: p.x, ch, rgb, attrs, baseline: p.y, run: self.runs });
         }
     }
 
@@ -406,7 +461,9 @@ impl Painter {
             text: Vec::new(),
             hlines: Vec::new(),
             vlines: Vec::new(),
+            runs: 0,
             clips: Vec::new(),
+            alphas: Vec::new(),
             fonts: &mut self.fonts,
         };
         // Browsers paint a white canvas under the page.
@@ -601,8 +658,12 @@ fn compose(cols: usize, rows: usize, canvas: &Canvas, mut text: Vec<Text>, hline
     // Left to right along each row, never putting a glyph on the columns of the one before it:
     // proportional fonts (form fields) and sub-pixel drift would otherwise overwrite.
     placed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let mut last: Option<(usize, usize, usize)> = None; // (row, col, width in cells)
+    // The last glyph placed of each run (row, col, width in cells), and the run each cell's
+    // glyph came from.
+    let mut last_of: HashMap<u32, (usize, usize, usize)> = HashMap::new();
+    let mut owner: Vec<u32> = vec![u32::MAX; cols * rows];
     for (i, &(row, x, t)) in placed.iter().enumerate() {
+        let last = last_of.get(&t.run).copied();
         // Invisible characters take no cell. The shaper leaves a zero-width space glyph in their
         // place, which shows up here as a space sharing its position with the next glyph.
         let shares_x = placed.get(i + 1).is_some_and(|&(r, nx, _)| r == row && (nx - x).abs() < 0.5);
@@ -631,9 +692,18 @@ fn compose(cols: usize, rows: usize, canvas: &Canvas, mut text: Vec<Text>, hline
         if col >= cols {
             continue;
         }
-        last = Some((row, col, width));
+        last_of.insert(t.run, (row, col, width));
         if t.ch == ' ' {
             continue;
+        }
+        // Another run's glyph already here: the one painted later is on top.
+        let here = row * cols + col;
+        if owner[here] != u32::MAX && owner[here] != t.run && owner[here] > t.run {
+            continue;
+        }
+        owner[here] = t.run;
+        if width == 2 && col + 1 < cols {
+            owner[here + 1] = t.run;
         }
         let (x0, x1) = ((col as f64 * CELL_W) as usize, ((col + 1) as f64 * CELL_W) as usize);
         let qx = (x1 - x0) / 4;
