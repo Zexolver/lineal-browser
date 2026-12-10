@@ -122,8 +122,8 @@ jobs:
           path: dist/*
 
   release:
-    name: Draft release
-    # Drafted even when a macOS build was cancelled or failed, as long as every other platform's
+    name: Release
+    # Published (a version with a `-`, as 0.2.0-alpha.14, as a pre-release) even when a macOS build was cancelled or failed, as long as every other platform's
     # archive is there (checked below).
     if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build.result != 'skipped'
     needs: build
@@ -144,6 +144,8 @@ jobs:
       - run: cd dist && sha256sum * > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          name: Lineal ${{ github.ref_name }}
+          draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
           files: dist/*
