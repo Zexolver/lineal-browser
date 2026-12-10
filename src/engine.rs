@@ -530,8 +530,7 @@ fn fix_containing_blocks(doc: &mut BaseDocument) {
             chain.push(a);
             at = n.layout_parent.get();
         }
-        let (Some(block), Some(&first)) = (block, chain.first()) else { continue };
-        let Some(parent_node) = tree.get(first) else { continue };
+        let (Some(block), false) = (block, chain.is_empty()) else { continue };
         // Where the parent's border box is in the containing block's.
         let (mut px, mut py) = (0.0f32, 0.0f32);
         for &a in &chain {
@@ -539,18 +538,29 @@ fn fix_containing_blocks(doc: &mut BaseDocument) {
             px += l.x;
             py += l.y;
         }
-        let (inset, own, pl, bl) =
-            (&node.style().inset, node.final_layout(), parent_node.final_layout(), block.final_layout());
+        // Where it goes in its parent, worked out from its insets (against the containing
+        // block's padding box) and margins: not from where it is now, which may already be
+        // this (a layout kept from before is not done again).
+        let Some(styles) = node.primary_styles() else { continue };
+        let (own, bl) = (node.final_layout(), block.final_layout());
+        let (pad_w, pad_h) =
+            (bl.size.width - bl.border.left - bl.border.right, bl.size.height - bl.border.top - bl.border.bottom);
+        let inset = |value: style::values::computed::position::Inset, basis: f32| match value {
+            style::values::generics::position::GenericInset::LengthPercentage(lp) => {
+                Some(lp.resolve(style::values::computed::Length::new(basis)).px())
+            }
+            _ => None,
+        };
         let (mut x, mut y) = (own.location.x, own.location.y);
-        if !inset.left.is_auto() {
-            x += bl.border.left - pl.border.left - px;
-        } else if !inset.right.is_auto() {
-            x += (bl.size.width - bl.border.right) - (pl.size.width - pl.border.right) - px;
+        if let Some(left) = inset(styles.clone_left(), pad_w) {
+            x = bl.border.left + left + own.margin.left - px;
+        } else if let Some(right) = inset(styles.clone_right(), pad_w) {
+            x = bl.size.width - bl.border.right - right - own.margin.right - own.size.width - px;
         }
-        if !inset.top.is_auto() {
-            y += bl.border.top - pl.border.top - py;
-        } else if !inset.bottom.is_auto() {
-            y += (bl.size.height - bl.border.bottom) - (pl.size.height - pl.border.bottom) - py;
+        if let Some(top) = inset(styles.clone_top(), pad_h) {
+            y = bl.border.top + top + own.margin.top - py;
+        } else if let Some(bottom) = inset(styles.clone_bottom(), pad_h) {
+            y = bl.size.height - bl.border.bottom - bottom - own.margin.bottom - own.size.height - py;
         }
         if (x, y) != (own.location.x, own.location.y) {
             moves.push((id, x, y, own.size, chain));
