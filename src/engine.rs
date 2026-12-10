@@ -128,6 +128,7 @@ impl Engine {
              input:focus, textarea:focus {{ outline: none !important; }} \
              table {{ border-collapse: separate !important; border-spacing: 0 !important; }}"
         );
+        let shell = Arc::new(Shell { tx: tx.clone(), queued: std::sync::atomic::AtomicBool::new(false) });
         Engine {
             font_ctx,
             net: Arc::new(Net {
@@ -136,9 +137,11 @@ impl Engine {
                 pending: Arc::new(AtomicUsize::new(0)),
                 source: Mutex::new(None),
                 cache: Arc::new(Mutex::new(HashMap::new())),
+                swatches: Mutex::new(HashMap::new()),
+                shell: shell.clone(),
             }),
             nav: Arc::new(Nav { tx: tx.clone() }),
-            shell: Arc::new(Shell { tx: tx.clone(), queued: std::sync::atomic::AtomicBool::new(false) }),
+            shell,
             ua_css,
             tx,
             next_page: std::sync::atomic::AtomicU64::new(1),
@@ -199,6 +202,7 @@ impl Engine {
         let mut page = Page {
             id,
             doc,
+            net: self.net.clone(),
             painter: Painter::default(),
             map: RowMap::default(),
             pointer_cell: None,
@@ -702,6 +706,8 @@ fn viewport_px(cols: usize, rows: usize) -> (u32, u32) {
 pub struct Page {
     id: u64,
     pub doc: HtmlDocument,
+    /// For the colours of pictures (see [`Net::swatch`]).
+    net: Arc<Net>,
     painter: Painter,
     /// Row layout of the last paint, to turn screen rows back into page positions.
     map: RowMap,
@@ -910,7 +916,8 @@ impl Page {
                 crate::paint::Grid::blank(cols, rows)
             }
         };
-        image_placeholders(&self.doc, &mut grid);
+        let net = &self.net;
+        image_placeholders(&self.doc, &mut grid, &|url| net.swatch(url));
         field_placeholders(&self.doc, &mut grid);
         if let Some(caret) = self.script.as_ref().and_then(|s| s.caret()) {
             draw_caret(&self.doc, &mut grid, caret);
@@ -1316,7 +1323,7 @@ fn tag(node: &blitz_dom::Node) -> Option<&str> {
 /// what it stands for: an emoji picture (chat apps swap emoji for pictures whose alt text is the
 /// emoji) as the emoji itself, a small image (an avatar, an icon) as its initials or nothing, a
 /// larger one as a box a shade off the page's background with its alt text. Never over text.
-fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
+fn image_placeholders(doc: &BaseDocument, grid: &mut Grid, swatch: &dyn Fn(&Url) -> Arc<[[u8; 3]]>) {
     let scroll = doc.viewport_scroll();
     let mut stack = vec![doc.root_node().id];
     while let Some(id) = stack.pop() {
@@ -1507,7 +1514,13 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid) {
                 continue;
             }
             let behind = grid.cells[t0 * grid.cols + x0].bg;
-            let tile = tile_color(&key);
+            // The picture's own colour once known, so a person's square matches their picture
+            // (the first of its colours that stands out from the page: not the white around a
+            // face on a white page).
+            let apart = |c: &[u8; 3]| (0..3).map(|i| c[i].abs_diff(behind[i]) as u32).sum::<u32>() >= 60;
+            let tile = picture_url(doc, node)
+                .and_then(|u| swatch(&u).iter().copied().find(apart))
+                .unwrap_or_else(|| tile_color(&key));
             tile_over(grid, x0..x1, t0..=t1, behind, tile);
             let row = middle.clamp(t0, t1);
             let width = initials.chars().count();
@@ -1681,6 +1694,41 @@ fn tile_over(
     }
 }
 
+/// Where the picture an image, a picture background or an avatar (by the picture in it) is.
+fn picture_url(doc: &BaseDocument, node: &blitz_dom::Node) -> Option<Url> {
+    use style::url::ComputedUrl;
+    use style::values::computed::image::Image;
+    let own = |n: &blitz_dom::Node| -> Option<Url> {
+        if tag(n) == Some("img") {
+            let src = n.attr(blitz_dom::local_name!("src")).filter(|s| !s.trim().is_empty())?;
+            return doc.base_url().join(src.trim()).ok();
+        }
+        n.primary_styles()?.get_background().background_image.0.iter().find_map(|i| match i {
+            Image::Url(ComputedUrl::Valid(u)) => Url::parse(u.as_str()).ok(),
+            _ => None,
+        })
+    };
+    if let Some(url) = own(node) {
+        return Some(url);
+    }
+    // In an avatar: the picture a few levels in.
+    let mut level = vec![node.id];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for id in level {
+            for &c in doc.get_node(id).map(|n| n.children.as_slice()).unwrap_or(&[]) {
+                let Some(child) = doc.get_node(c).filter(|c| c.is_element()) else { continue };
+                if let Some(url) = own(child) {
+                    return Some(url);
+                }
+                next.push(c);
+            }
+        }
+        level = next;
+    }
+    None
+}
+
 /// Whether an element's background is a picture (which isn't fetched: see `image_placeholders`).
 fn background_picture(node: &blitz_dom::Node) -> bool {
     use style::values::computed::image::Image;
@@ -1826,6 +1874,60 @@ struct Net {
     source: Mutex<Option<Url>>,
     /// Recently fetched subresources, so going back and forth doesn't refetch stylesheets.
     cache: Arc<Mutex<HashMap<Url, Bytes>>>,
+    /// The colours of pictures shown as squares (see [`Net::swatch`]): none while being found
+    /// out, or if there are none.
+    swatches: Mutex<HashMap<Url, Arc<[[u8; 3]]>>>,
+    /// To have the page painted again when a colour arrives.
+    shell: Arc<Shell>,
+}
+
+impl Net {
+    /// The colours of the picture at `url`, the most first (see [`crate::swatch`]), if known;
+    /// else it is fetched (once) and the page painted again once it is.
+    fn swatch(self: &Arc<Self>, url: &Url) -> Arc<[[u8; 3]]> {
+        let mut swatches = self.swatches.lock().unwrap();
+        if let Some(known) = swatches.get(url) {
+            return known.clone();
+        }
+        if swatches.len() > 4096 {
+            swatches.clear();
+        }
+        swatches.insert(url.clone(), Arc::from([]));
+        drop(swatches);
+        if !matches!(url.scheme(), "http" | "https" | "data" | "file") {
+            return Arc::from([]);
+        }
+        let (net, url) = (self.clone(), url.clone());
+        let source = self.source.lock().unwrap().clone();
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        self.rt.spawn(async move {
+            net.client.blocker.wait_ready().await;
+            let blocked = net.client.blocker.should_block(&url, source.as_ref(), crate::blocker::kind_for(&url));
+            let cached = net.cache.lock().unwrap().get(&url).cloned();
+            let bytes = match (blocked, cached) {
+                (true, _) => None,
+                (false, Some(bytes)) => Some(bytes),
+                (false, None) => match url.scheme() {
+                    "data" => data_url(url.as_str()),
+                    "file" => match url.to_file_path() {
+                        Ok(p) => tokio::fs::read(p).await.ok().map(Bytes::from),
+                        Err(_) => None,
+                    },
+                    _ => fetch_resource(&net.client, &Request::get(url.clone())).await.map(|(_, b)| b),
+                },
+            };
+            let colours = match bytes {
+                Some(b) => tokio::task::spawn_blocking(move || crate::swatch::colours_of(&b)).await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            if !colours.is_empty() {
+                net.swatches.lock().unwrap().insert(url, colours.into());
+                net.shell.request_redraw();
+            }
+            net.pending.fetch_sub(1, Ordering::Relaxed);
+        });
+        Arc::from([])
+    }
 }
 
 /// Resources we skip for now: fonts (we always use our own) and images (not drawn yet).
@@ -1858,6 +1960,7 @@ impl NetProvider for Net {
             return;
         }
         if let Some(bytes) = self.cache.lock().unwrap().get(&url).cloned() {
+            let bytes = if crate::swatch::is_picture(&bytes) { Bytes::new() } else { bytes };
             self.rt.spawn_blocking(move || handler.bytes(url.to_string(), bytes));
             return;
         }
@@ -1888,8 +1991,10 @@ impl NetProvider for Net {
                         if c.len() > 200 {
                             c.clear();
                         }
-                        c.insert(url, bytes.clone());
+                        c.insert(url.clone(), bytes.clone());
                     }
+                    // Pictures aren't drawn (kept only for their colour: `Net::swatch`).
+                    let bytes = if crate::swatch::is_picture(&bytes) { Bytes::new() } else { bytes };
                     // Parsing CSS can take a while; keep it off the UI thread.
                     let _ = tokio::task::spawn_blocking(move || handler.bytes(final_url, bytes)).await;
                 }
@@ -2356,6 +2461,62 @@ mod layout_fix_tests {
         assert!(text.lines().any(|l| l.trim() == "AL"), "an avatar is its initials: {text:?}");
         assert!(text.contains('●') && !text.contains('▀'), "a small disc is a dot, not a blob: {text:?}");
         assert!(grid.cells.iter().all(|c| c.bg != [228, 228, 234]), "no light grey boxes on a dark page");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_avatar_takes_the_colour_of_its_picture() {
+        let dir = std::env::temp_dir().join(format!("lineal-swatch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("face.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([30, 160, 90, 255])).save(&file).unwrap();
+        let src = Url::from_file_path(&file).unwrap();
+        let engine = plain_engine();
+        let html = format!(
+            r#"<body style="margin:0; background:#222; color:#ddd"><p>.</p>
+            <div class="avatar" data-user-name="Ann Bee" style="width:40px;height:40px"><img src="{src}" alt=""></div>"#
+        );
+        let mut page = engine.page(&html, &Url::parse("https://lineal.test/").unwrap(), 40, 10);
+        let initials = |grid: &Grid| {
+            grid.cells.iter().find(|c| c.ch == 'A').map(|c| (c.bg, grid.cells.iter().any(|n| n.ch == 'B')))
+        };
+        let (first, both) = initials(&page.paint()).expect("the avatar's initials");
+        assert!(both, "both initials");
+        assert_ne!(first, [30, 160, 90], "not known yet: a colour of its own meanwhile");
+        for _ in 0..200 {
+            if engine.pending() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (then, _) = initials(&page.paint()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(then.iter().zip([30, 160, 90]).all(|(a, b)| a.abs_diff(b) <= 2), "the picture's colour: {then:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pictures_are_not_drawn_whatever_their_address_says() {
+        // No `.png` at the end (as avatars' addresses often are): Blitz would draw it if given it.
+        let dir = std::env::temp_dir().join(format!("lineal-nopicture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("photo");
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 40, 180, 255]))
+            .write_to(&mut std::fs::File::create(&file).unwrap(), image::ImageFormat::Png)
+            .unwrap();
+        let src = Url::from_file_path(&file).unwrap();
+        let engine = plain_engine();
+        let html = format!(r#"<body style="margin:0"><img src="{src}" style="width:160px;height:96px"><p>after</p>"#);
+        let mut page = engine.page(&html, &Url::parse("https://lineal.test/").unwrap(), 40, 12);
+        for _ in 0..200 {
+            if engine.pending() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let grid = page.paint();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(grid.text().contains("after"));
+        assert!(grid.cells.iter().all(|c| c.bg != [200, 40, 180] && c.fg != [200, 40, 180]), "the picture isn't drawn");
     }
 
     #[tokio::test(flavor = "current_thread")]

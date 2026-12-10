@@ -17,6 +17,7 @@ mod paint;
 mod profile;
 mod script;
 mod storage;
+mod swatch;
 mod ui;
 mod wasm;
 mod websocket;
@@ -566,7 +567,15 @@ async fn dump(
     // What the page's scripts kept (cookies they set, `localStorage`).
     let _ = jar.save();
     let _ = client.storage.save();
-    let grid = page.paint_full(5000);
+    let mut grid = page.paint_full(5000);
+    if *output == Output::Html {
+        // The colours of the avatars and icons painted (see `swatch`), asked for just now.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.pending() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        grid = page.paint_full(5000);
+    }
     let text = match output {
         Output::Html => grid_html(&grid),
         _ => grid.text(),

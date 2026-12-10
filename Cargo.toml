@@ -61,6 +61,8 @@ wasmi = { version = "2.0.5", default-features = false, features = ["std", "valid
 wasmi_core = { version = "=2.0.5", default-features = false }
 # CompressionStream / DecompressionStream (already built for reqwest).
 flate2 = "1"
+# Decoding avatars and icons for their colour (see `swatch`); Blitz already builds the crate.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [features]
 default = []
