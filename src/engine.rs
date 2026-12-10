@@ -1361,8 +1361,11 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid, swatch: &dyn Fn(&Url)
         let painted = background_picture(node);
         // A small rounded box in a colour (a server without a picture, a folder, an app's icon
         // button): cells can't round it, so it is made a square rather than a lumpy blob.
-        let fill = if picture || painted || avatar { None } else { rounded_fill(node) };
-        if !picture && !((painted || avatar) && textless()) && fill.is_none() {
+        // (A server's icon showing its initials while its picture won't come keeps the picture
+        // in its style: it is drawn by its colour.)
+        let stands_in = picture || ((painted || avatar) && textless());
+        let fill = if stands_in { None } else { rounded_fill(node) };
+        if !stands_in && fill.is_none() {
             continue;
         }
         let size = node.final_layout().size;
@@ -1386,9 +1389,18 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid, swatch: &dyn Fn(&Url)
             (if into > 0.6 && y0 < y1 { y0 + 1 } else { y0 }, if out < 0.35 && y1 > y0 { y1 - 1 } else { y1 });
         let (t0, t1) = if t0 <= t1 { (t0, t1) } else { (y0, y0) };
         if let Some((rgb, alpha)) = fill {
-            let behind = grid.cells[t0 * grid.cols + x0].bg;
-            let tile = blend(rgb, behind, alpha);
-            tile_over(grid, x0..x1, t0..=t1, behind, tile);
+            let behind = behind_of(grid, x0..x1, t0..=t1);
+            // A server without a picture, its initials on a box of the site's one colour: a
+            // colour of its own instead, by its initials, as servers with pictures have.
+            let text = node.text_content();
+            let initials = text.trim();
+            let blob = blend(rgb, behind, alpha);
+            let tile = if (1..=3).contains(&initials.chars().count()) && initials.chars().all(|c| c.is_uppercase()) {
+                tile_color(&initials.to_lowercase())
+            } else {
+                blob
+            };
+            tile_over(grid, x0..x1, t0..=t1, &[behind, blob], tile);
             continue;
         }
         // What it stands for: its alt text, else the label of it or of what holds it (a server's
@@ -1409,7 +1421,7 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid, swatch: &dyn Fn(&Url)
                     return false;
                 }
                 let s = n.final_layout().size;
-                tag(n) == tag(node) && (s.width - size.width).abs() < 1.0 && (s.height - size.height).abs() < 1.0
+                tag(n) == tag(node) && (s.width - size.width).abs() <= 2.0 && (s.height - size.height).abs() <= 2.0
             };
             parent.children.iter().filter(|&&c| doc.get_node(c).is_some_and(same)).count() > 1
         };
@@ -1513,7 +1525,7 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid, swatch: &dyn Fn(&Url)
             if key.is_empty() {
                 continue;
             }
-            let behind = grid.cells[t0 * grid.cols + x0].bg;
+            let behind = behind_of(grid, x0..x1, t0..=t1);
             // The picture's own colour once known, so a person's square matches their picture
             // (the first of its colours that stands out from the page: not the white around a
             // face on a white page).
@@ -1521,7 +1533,7 @@ fn image_placeholders(doc: &BaseDocument, grid: &mut Grid, swatch: &dyn Fn(&Url)
             let tile = picture_url(doc, node)
                 .and_then(|u| swatch(&u).iter().copied().find(apart))
                 .unwrap_or_else(|| tile_color(&key));
-            tile_over(grid, x0..x1, t0..=t1, behind, tile);
+            tile_over(grid, x0..x1, t0..=t1, &[behind], tile);
             let row = middle.clamp(t0, t1);
             let width = initials.chars().count();
             let start = x0 + cols.saturating_sub(width) / 2;
@@ -1619,7 +1631,7 @@ fn rounded_fill(node: &blitz_dom::Node) -> Option<([u8; 3], f32)> {
     let s = node.primary_styles()?;
     let size = node.final_layout().size;
     let (w, h) = (size.width, size.height);
-    if !(16.0..=72.0).contains(&w) || !(16.0..=72.0).contains(&h) || !(0.6..=1.7).contains(&(w / h)) {
+    if !(12.0..=72.0).contains(&w) || !(12.0..=72.0).contains(&h) || !(0.6..=1.7).contains(&(w / h)) {
         return None;
     }
     let radius =
@@ -1663,32 +1675,94 @@ fn tile_color(key: &str) -> [u8; 3] {
     COLOURS[hash as usize % COLOURS.len()]
 }
 
-/// Makes the cells of an icon a square of `tile`: what shows the page behind it (`behind`, the
-/// round corners a blob of cells leaves) and outlines become `tile`; what is drawn on it stays.
+/// The colour of the page around an icon's cells: the one most of the cells just outside them
+/// show (its own corner cell may be its blob, or another icon's).
+fn behind_of(grid: &Grid, cols: std::ops::Range<usize>, rows: std::ops::RangeInclusive<usize>) -> [u8; 3] {
+    let (r0, r1, c0, c1) = (*rows.start(), *rows.end(), cols.start, cols.end);
+    let mut seen: Vec<([u8; 3], usize)> = Vec::new();
+    for row in r0.saturating_sub(1)..=(r1 + 1).min(grid.rows.saturating_sub(1)) {
+        for col in c0.saturating_sub(1)..(c1 + 1).min(grid.cols) {
+            if (r0..=r1).contains(&row) && (c0..c1).contains(&col) {
+                continue;
+            }
+            let cell = &grid.cells[row * grid.cols + col];
+            let halves = if matches!(cell.ch, '▀' | '▄') { [cell.fg, cell.bg] } else { [cell.bg, cell.bg] };
+            for c in halves {
+                match seen.iter_mut().find(|(s, _)| *s == c) {
+                    Some((_, n)) => *n += 1,
+                    None => seen.push((c, 1)),
+                }
+            }
+        }
+    }
+    seen.into_iter().max_by_key(|&(_, n)| n).map_or_else(|| grid.cells[r0 * grid.cols + c0].bg, |(c, _)| c)
+}
+
+/// Makes the cells of an icon a square of `tile`: what shows the colours in `under` (the page
+/// behind it, which the round corners a blob of cells leaves show; the box's own colour) and
+/// outlines become `tile`; what is drawn on it stays.
 fn tile_over(
     grid: &mut Grid,
     cols: std::ops::Range<usize>,
     rows: std::ops::RangeInclusive<usize>,
-    behind: [u8; 3],
+    under: &[[u8; 3]],
     tile: [u8; 3],
 ) {
-    let near = |a: [u8; 3], b: [u8; 3]| (0..3).all(|i| a[i].abs_diff(b[i]) <= 8);
-    for row in rows.filter(|&r| r < grid.rows) {
+    let near = |a: [u8; 3]| under.iter().any(|b| (0..3).all(|i| a[i].abs_diff(b[i]) <= 8));
+    let behind = under[0];
+    let close = |a: [u8; 3], b: [u8; 3]| (0..3).all(|i| a[i].abs_diff(b[i]) <= 8);
+    // The colours the icon was drawn in (what of it spills out of the square goes, below).
+    let mut drawn: Vec<[u8; 3]> = Vec::new();
+    for row in rows.clone().filter(|&r| r < grid.rows) {
+        for col in cols.clone().filter(|&c| c < grid.cols) {
+            let cell = &grid.cells[row * grid.cols + col];
+            let halves = if matches!(cell.ch, '▀' | '▄') { vec![cell.fg, cell.bg] } else { vec![cell.bg] };
+            for c in halves {
+                if !close(c, behind) && !drawn.iter().any(|&d| close(c, d)) && drawn.len() < 8 {
+                    drawn.push(c);
+                }
+            }
+        }
+    }
+    for row in rows.clone().filter(|&r| r < grid.rows) {
         for col in cols.clone().filter(|&c| c < grid.cols) {
             let cell = &mut grid.cells[row * grid.cols + col];
             if ('\u{2500}'..='\u{257f}').contains(&cell.ch) {
                 cell.ch = ' '; // a line drawn round it
             }
-            if near(cell.bg, behind) {
+            if near(cell.bg) {
                 cell.bg = tile;
             }
             if matches!(cell.ch, '▀' | '▄') {
-                if near(cell.fg, behind) {
+                if near(cell.fg) {
                     cell.fg = tile;
                 }
                 if cell.fg == cell.bg {
                     cell.ch = ' ';
                 }
+            }
+        }
+    }
+    // A rounded box's cells reach out of the square it was made: those are the page again.
+    let (r0, r1, c0, c1) = (*rows.start(), *rows.end(), cols.start, cols.end);
+    for row in r0.saturating_sub(1)..=(r1 + 1).min(grid.rows.saturating_sub(1)) {
+        for col in c0.saturating_sub(1)..(c1 + 1).min(grid.cols) {
+            if (r0..=r1).contains(&row) && (c0..c1).contains(&col) {
+                continue;
+            }
+            let cell = &mut grid.cells[row * grid.cols + col];
+            if !matches!(cell.ch, ' ' | '▀' | '▄') {
+                continue;
+            }
+            let spilt = |c: [u8; 3]| drawn.iter().any(|&d| close(c, d));
+            if spilt(cell.bg) {
+                cell.bg = behind;
+            }
+            if spilt(cell.fg) {
+                cell.fg = behind;
+            }
+            if cell.ch != ' ' && cell.fg == cell.bg {
+                cell.ch = ' ';
             }
         }
     }
