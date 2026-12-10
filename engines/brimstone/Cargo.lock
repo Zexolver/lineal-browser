@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "lineal"
-version = "0.2.0-alpha.11"
+version = "0.2.0-alpha.12"
 dependencies = [
  "adblock",
  "anyrender",
@@ -1975,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "lineal-brimstone"
-version = "0.2.0-alpha.11"
+version = "0.2.0-alpha.12"
 dependencies = [
  "brimstone_core",
  "brimstone_serialized_heap",
