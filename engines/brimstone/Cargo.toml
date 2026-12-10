@@ -7,7 +7,7 @@
 #     cd engines/brimstone && cargo build --release      ->  target/release/lineal-brimstone
 [package]
 name = "lineal-brimstone"
-version = "0.2.0-alpha.14"
+version = "0.2.0-alpha.15"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
