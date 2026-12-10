@@ -168,6 +168,9 @@ pub async fn start(http: &Http, page: &Url, request: FetchRequest) -> Result<Ans
     };
     let client = if with_credentials { &http.client } else { &http.anonymous };
     let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| "bad method".to_string())?;
+    if !crate::may_send(method.as_str()) {
+        return Err(format!("{} not sent: read-only (LINEAL_READ_ONLY)", method.as_str()));
+    }
     let cors = !same_origin && !request.no_cors;
 
     if cors && needs_preflight(&request) {

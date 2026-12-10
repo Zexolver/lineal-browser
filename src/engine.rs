@@ -1956,6 +1956,9 @@ impl crate::script::Fetcher for ScriptNet {
 
 async fn fetch_resource(http: &crate::net::Http, req: &Request) -> Option<(Url, Bytes)> {
     use crate::cache::Lookup;
+    if !crate::may_send(req.method.as_str()) {
+        return None;
+    }
     // Only plain GETs without credentials go through the HTTP cache.
     let cacheable = req.method == reqwest::Method::GET
         && matches!(req.body, Body::Empty)

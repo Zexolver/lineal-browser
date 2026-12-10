@@ -62,8 +62,22 @@ Options:
 Environment:
   LINEAL_SEARCH      search URL template, %s is replaced by the query
   LINEAL_HOME        start page when no URL is given (default about:home)
+  LINEAL_READ_ONLY   if set, send sites nothing that could change anything: only GET/HEAD
+                     requests, and on WebSockets only `op` 1, 2 and 6 (connect, heartbeat)
 
 Press F1 inside Lineal for keys.";
+
+/// `LINEAL_READ_ONLY`: send sites only reads (for looking at a real account while debugging,
+/// with no chance of a script posting, reacting, marking read or changing a setting).
+pub fn read_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LINEAL_READ_ONLY").is_some_and(|v| !v.is_empty()))
+}
+
+/// Whether a request with this method may go out (see [`read_only`]).
+pub fn may_send(method: &str) -> bool {
+    !read_only() || matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+}
 
 #[derive(PartialEq)]
 enum Output {

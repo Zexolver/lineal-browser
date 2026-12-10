@@ -108,6 +108,15 @@ async fn open(connect: &Connect) -> Result<(tokio_tungstenite::WebSocketStream<B
     Ok((socket, protocol))
 }
 
+/// In read-only mode, what may still be sent: a gateway's identify (`op` 2), resume (6) and
+/// heartbeat (1), which change nothing.
+fn connecting_only(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("op").and_then(serde_json::Value::as_u64))
+        .is_some_and(|op| matches!(op, 1 | 2 | 6))
+}
+
 /// Connects and then relays: what arrives goes to `tell`, what the page sends comes through
 /// `commands`. Ends when the connection does, or when the page lets go of `commands`.
 pub async fn run(connect: Connect, mut commands: UnboundedReceiver<SocketCommand>, tell: impl Fn(SocketEvent)) {
@@ -146,6 +155,8 @@ pub async fn run(connect: Connect, mut commands: UnboundedReceiver<SocketCommand
             },
             command = commands.recv(), if !closing => {
                 let sent = match command {
+                    Some(SocketCommand::Text(text)) if crate::read_only() && !connecting_only(&text) => Ok(()),
+                    Some(SocketCommand::Binary(_)) if crate::read_only() => Ok(()),
                     Some(SocketCommand::Text(text)) => socket.send(Message::text(text)).await,
                     Some(SocketCommand::Binary(bytes)) => socket.send(Message::binary(bytes)).await,
                     Some(SocketCommand::Close(code, reason)) => {

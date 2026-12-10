@@ -160,6 +160,9 @@ fn referrer_header(from: &Url, to: &Url) -> Option<String> {
 }
 
 async fn fetch_http(http: &Http, req: &Request) -> Result<Outcome, String> {
+    if req.method == Method::Post && !crate::may_send("POST") {
+        return Err("not sent: read-only (LINEAL_READ_ONLY)".into());
+    }
     let cacheable = req.method == Method::Get;
     let mut stale = None;
     if cacheable {
