@@ -486,6 +486,11 @@ section("smaller things", () => {
   const a = new BroadcastChannel("c"), b = new BroadcastChannel("c"), other = new BroadcastChannel("d");
   const got = []; b.onmessage = (e) => got.push("b:" + e.data.x); a.onmessage = () => got.push("a (the sender must not hear itself)"); other.onmessage = () => got.push("d (another channel)");
   a.postMessage({ x: 1 }); window.__channel = got;
+  const svgNs = "http://www.w3.org/2000/svg", svgA = document.createElementNS(svgNs, "a");
+  svgA.setAttribute("href", "/svg-link");
+  const svgHost = document.createElement("div"); svgHost.innerHTML = '<svg><path d="M0 0"/><a href="/x"><text>t</text></a></svg>';
+  eq("SVG element classes", [svgA instanceof SVGAElement, svgA instanceof SVGElement, svgA.href.baseVal, svgHost.firstChild instanceof SVGSVGElement, svgHost.querySelector("path") instanceof SVGGeometryElement, svgHost.querySelector("a") instanceof SVGAElement, svgA instanceof HTMLAnchorElement],
+    [true, true, "/svg-link", true, true, true, false]);
   eq("Notification", [Notification.permission, typeof Notification.requestPermission], ["denied", "function"]);
   const img = new Image(3, 4);
   eq("Image", [img instanceof HTMLImageElement, img.width, img.localName], [true, 3, "img"]);

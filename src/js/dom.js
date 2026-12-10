@@ -970,6 +970,41 @@
     focus() {} blur() {}
   }
   class HTMLUnknownElement extends HTMLElement {}
+  // SVG's own classes, one per tag as in a browser (frameworks test links with
+  // `instanceof SVGAElement`); `svgClasses` maps tag names to them.
+  class SVGGraphicsElement extends SVGElement {}
+  class SVGGeometryElement extends SVGGraphicsElement { getTotalLength() { return 0; } }
+  const svgClasses = {};
+  const svgClass = (name, tags, base) => {
+    const cls = { [name]: class extends (base || SVGGraphicsElement) {} }[name];
+    for (const t of tags.split(" ")) svgClasses[t] = cls;
+    return cls;
+  };
+  const SVGSVGElement = svgClass("SVGSVGElement", "svg");
+  const SVGAElement = svgClass("SVGAElement", "a");
+  // `href` is an animated string: its base value is the attribute.
+  Object.defineProperty(SVGAElement.prototype, "href", {
+    configurable: true,
+    get() { const el = this; const v = () => el.getAttribute("href") ?? el.getAttribute("xlink:href") ?? ""; return { get baseVal() { return v(); }, set baseVal(s) { el.setAttribute("href", s); }, get animVal() { return v(); } }; },
+  });
+  Object.defineProperty(SVGAElement.prototype, "target", { configurable: true, get() { const t = this.getAttribute("target") || ""; return { baseVal: t, animVal: t }; } });
+  const svgExports = {
+    SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, SVGAElement,
+    SVGGElement: svgClass("SVGGElement", "g"), SVGUseElement: svgClass("SVGUseElement", "use"),
+    SVGImageElement: svgClass("SVGImageElement", "image"), SVGTextElement: svgClass("SVGTextElement", "text"),
+    SVGTSpanElement: svgClass("SVGTSpanElement", "tspan"), SVGForeignObjectElement: svgClass("SVGForeignObjectElement", "foreignObject"),
+    SVGPathElement: svgClass("SVGPathElement", "path", SVGGeometryElement), SVGRectElement: svgClass("SVGRectElement", "rect", SVGGeometryElement),
+    SVGCircleElement: svgClass("SVGCircleElement", "circle", SVGGeometryElement), SVGEllipseElement: svgClass("SVGEllipseElement", "ellipse", SVGGeometryElement),
+    SVGLineElement: svgClass("SVGLineElement", "line", SVGGeometryElement), SVGPolylineElement: svgClass("SVGPolylineElement", "polyline", SVGGeometryElement),
+    SVGPolygonElement: svgClass("SVGPolygonElement", "polygon", SVGGeometryElement),
+    SVGDefsElement: svgClass("SVGDefsElement", "defs"), SVGSymbolElement: svgClass("SVGSymbolElement", "symbol", SVGElement),
+    SVGTitleElement: svgClass("SVGTitleElement", "title", SVGElement), SVGDescElement: svgClass("SVGDescElement", "desc", SVGElement),
+    SVGStyleElement: svgClass("SVGStyleElement", "style", SVGElement), SVGScriptElement: svgClass("SVGScriptElement", "script", SVGElement),
+    SVGLinearGradientElement: svgClass("SVGLinearGradientElement", "linearGradient", SVGElement), SVGRadialGradientElement: svgClass("SVGRadialGradientElement", "radialGradient", SVGElement),
+    SVGStopElement: svgClass("SVGStopElement", "stop", SVGElement), SVGClipPathElement: svgClass("SVGClipPathElement", "clipPath", SVGElement),
+    SVGMaskElement: svgClass("SVGMaskElement", "mask", SVGElement), SVGPatternElement: svgClass("SVGPatternElement", "pattern", SVGElement),
+    SVGFilterElement: svgClass("SVGFilterElement", "filter", SVGElement), SVGMarkerElement: svgClass("SVGMarkerElement", "marker", SVGElement),
+  };
 
   const tagClasses = {};
   const tag = (names, build) => {
@@ -977,7 +1012,7 @@
     for (const n of names.split(" ")) tagClasses[n] = cls;
     return cls;
   };
-  const elementClass = (name, ns) => (ns === "s" ? SVGElement : ns === "m" ? Element : tagClasses[name] || (name.includes("-") ? HTMLElement : /^[a-z][a-z0-9]*$/.test(name) && KNOWN.has(name) ? HTMLElement : HTMLUnknownElement));
+  const elementClass = (name, ns) => (ns === "s" ? svgClasses[name] || SVGElement : ns === "m" ? Element : tagClasses[name] || (name.includes("-") ? HTMLElement : /^[a-z][a-z0-9]*$/.test(name) && KNOWN.has(name) ? HTMLElement : HTMLUnknownElement));
   const KNOWN = new Set(("abbr address article aside b bdi bdo cite code dd dfn dt em figcaption figure footer header hgroup i kbd main mark nav noscript rp rt ruby " +
     "s samp section small strong sub summary sup u var wbr search").split(" "));
   const exported = {};
@@ -4019,6 +4054,7 @@
       PopStateEvent, HashChangeEvent, TransitionEvent, AnimationEvent, Animation, KeyframeEffect, AnimationPlaybackEvent, MutationObserver, Worker,
       IntersectionObserver, ResizeObserver,
       PerformanceObserver: Object.assign(class PerformanceObserver extends Observer {}, { supportedEntryTypes: [] }),
+      ...svgExports,
       Node, CharacterData, Text, Comment, Element, HTMLElement, SVGElement, HTMLUnknownElement, DocumentFragment, Document, HTMLDocument: Document,
       NodeList, HTMLCollection, DOMTokenList, Attr, TreeWalker, NodeIterator, Range, ShadowRoot,
       CSSRule, CSSGroupingRule, CSSStyleRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule,

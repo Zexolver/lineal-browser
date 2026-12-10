@@ -700,10 +700,16 @@ pub fn host_call(op: u32, args: &[Value]) -> Result<Value, String> {
         }
         _ => {}
     }
-    with_current_host(|host| host.call(op, args)).unwrap_or_else(|| {
-        thread_local!(static START: std::time::Instant = std::time::Instant::now());
-        NoPage(START.with(|s| *s)).call(op, args)
-    })
+    with_current_host(|host| host.call(op, args))
+        .unwrap_or_else(|| {
+            thread_local!(static START: std::time::Instant = std::time::Instant::now());
+            NoPage(START.with(|s| *s)).call(op, args)
+        })
+        // Which call it was helps tell where a page's script went wrong.
+        .map_err(|why| match OP_TABLE.iter().find(|&&(_, n)| n == op) {
+            Some((name, _)) if why.starts_with("host call:") => format!("{why} ({name})"),
+            _ => why,
+        })
 }
 
 pub(crate) fn console_push(level: &'static str, text: String) {
