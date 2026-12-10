@@ -159,7 +159,7 @@ impl js::Host for WorkerHost {
                 self.closed = true;
                 Value::Undefined
             }
-            op::WASM_COMPILE..=op::WASM_VALIDATE => crate::wasm::host_call(&mut self.wasm, op, args)?,
+            op::WASM_COMPILE..=op::WASM_FREE => crate::wasm::host_call(&mut self.wasm, op, args)?,
             _ => return Err("This is not available in a worker".into()),
         })
     }

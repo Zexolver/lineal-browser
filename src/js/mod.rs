@@ -280,6 +280,9 @@ host_ops! {
     WASM_GLOBAL = 114,
     /// `(bytes) -> bool`
     WASM_VALIDATE = 115,
+    /// `(kind, handle)`: JavaScript let go of a wasm handle (`e` function, memory, table or
+    /// global; `i` instance; `m` module).
+    WASM_FREE = 116,
 }
 
 /// For engine backends: what an `import` of `specifier` inside the module `referrer` refers to.
@@ -549,6 +552,11 @@ pub fn with_host<R>(host: &mut dyn Host, f: impl FnOnce() -> R) -> R {
 /// gone.
 pub fn set_external_buffer(id: u64, ptr: *mut u8, len: usize) {
     EXTERNAL.with_borrow_mut(|map| map.insert(id, (ptr as usize, len)));
+}
+
+/// Buffer `id` is no more (its memory was freed): scripts can't make a new one of it.
+pub fn forget_external_buffer(id: u64) {
+    EXTERNAL.with_borrow_mut(|map| map.remove(&id));
 }
 
 /// For engine backends: where the bytes of external buffer `id` are.

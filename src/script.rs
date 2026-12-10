@@ -724,7 +724,7 @@ impl js::Host for PageHost<'_> {
                 self.state.note(if done { HistoryChange::Moved(delta) } else { HistoryChange::Go(delta) });
                 Value::Undefined
             }
-            op::WASM_COMPILE..=op::WASM_VALIDATE => crate::wasm::host_call(&mut self.state.wasm, op, args)?,
+            op::WASM_COMPILE..=op::WASM_FREE => crate::wasm::host_call(&mut self.state.wasm, op, args)?,
             op::WS_OPEN => {
                 let url = self.state.url.join(str_arg(args, 0)?).map_err(|_| "The WebSocket address is not valid")?;
                 if !matches!(url.scheme(), "ws" | "wss") || url.fragment().is_some() {

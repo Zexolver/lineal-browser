@@ -3004,6 +3004,25 @@
     }
   };
   const links = new Map(); // link -> the JavaScript functions an instance imports, by import index
+  // Rust frees what JavaScript has let go of: a page may make thousands of instances (Brave
+  // Search's bot check makes one for every hash). Each handle's wrapper is registered here; a
+  // memory's buffer is detached before its bytes go.
+  const wasmFree = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(([kind, handle]) => {
+    if (kind === "e") {
+      const held = memoryBuffers.get(handle);
+      if (held) { hostDetach(held[0]); memoryBuffers.delete(handle); }
+      wasmFunctions.delete(handle);
+      wasmObjects.delete(handle);
+    }
+    let gone = "";
+    try { gone = host(OP.WASM_FREE, kind, handle); } catch (e) { /* the world is going away */ }
+    // The space these were in is gone: so are the functions its instances imported.
+    for (const l of String(gone).split(",")) if (l) links.delete(+l);
+  }) : null;
+  const tracked = (wrapper, kind, handle) => { if (wasmFree) wasmFree.register(wrapper, [kind, handle]); return wrapper; };
+  // Caches of wrappers by handle that don't keep them alive.
+  const weakGet = (map, handle) => { const ref = map.get(handle); return ref && ref.deref(); };
+  const weakSet = (map, handle, value) => map.set(handle, typeof WeakRef === "function" ? new WeakRef(value) : { deref: () => value });
   let nextLink = 1;
   // Runs a call to its end, doing the imports it asks for along the way.
   const wasmSteps = (first) => {
@@ -3033,24 +3052,26 @@
   };
   const wasmFunctions = new Map();
   const wasmFunction = (handle) => {
-    let f = wasmFunctions.get(handle);
+    let f = weakGet(wasmFunctions, handle);
     if (f) return f;
     const [params] = host(OP.WASM_FUNC_TYPE, handle).split("\t").map((s) => (s ? s.split(",") : []));
     f = function (...args) { return wasmSteps(wasmHost(OP.WASM_CALL, handle, params.map((t, i) => toToken(t, args[i])).join("\t"))); };
     Object.defineProperty(f, "length", { value: params.length });
     Object.defineProperty(f, "name", { value: String(handle) });
     f[WASM_HANDLE] = handle;
-    wasmFunctions.set(handle, f);
+    weakSet(wasmFunctions, handle, f);
+    tracked(f, "e", handle);
     return f;
   };
   const made = (Kind, handle) => { const o = Object.create(Kind.prototype); o[WASM_HANDLE] = handle; return o; };
   const wasmObjects = new Map(); // handle -> the Memory, Table or Global for it
-  const wasmObject = (Kind, handle) => { let o = wasmObjects.get(handle); if (!o) { o = made(Kind, handle); wasmObjects.set(handle, o); } return o; };
+  const wasmObject = (Kind, handle) => { let o = weakGet(wasmObjects, handle); if (!o) { o = made(Kind, handle); weakSet(wasmObjects, handle, o); tracked(o, "e", handle); } return o; };
   class Memory {
     constructor(descriptor) {
       if (!descriptor || descriptor.initial === undefined) throw new TypeError("A memory needs an initial size");
       this[WASM_HANDLE] = wasmHost(OP.WASM_MEMORY_NEW, Number(descriptor.initial), descriptor.maximum === undefined ? -1 : Number(descriptor.maximum));
-      wasmObjects.set(this[WASM_HANDLE], this);
+      weakSet(wasmObjects, this[WASM_HANDLE], this);
+      tracked(this, "e", this[WASM_HANDLE]);
     }
     get buffer() {
       const h = this[WASM_HANDLE];
@@ -3070,7 +3091,8 @@
       const element = descriptor && descriptor.element;
       this[WASM_HANDLE] = wasmHost(OP.WASM_TABLE_NEW, String(element), Number(descriptor.initial), descriptor.maximum === undefined ? -1 : Number(descriptor.maximum),
         value === undefined ? "n" : toToken(element === "anyfunc" ? "funcref" : String(element), value));
-      wasmObjects.set(this[WASM_HANDLE], this);
+      weakSet(wasmObjects, this[WASM_HANDLE], this);
+      tracked(this, "e", this[WASM_HANDLE]);
     }
     get length() { return +host(OP.WASM_TABLE, this[WASM_HANDLE], "size", 0, ""); }
     get(index) { return fromToken(wasmHost(OP.WASM_TABLE, this[WASM_HANDLE], "get", Number(index), "")); }
@@ -3082,7 +3104,8 @@
       const type = descriptor && descriptor.value;
       const token = value === undefined ? (type === "i64" ? "i0" : type === "externref" || type === "anyfunc" || type === "funcref" ? "n" : "0") : toToken(type === "anyfunc" ? "funcref" : type, value);
       this[WASM_HANDLE] = wasmHost(OP.WASM_GLOBAL_NEW, String(type), !!descriptor.mutable, token);
-      wasmObjects.set(this[WASM_HANDLE], this);
+      weakSet(wasmObjects, this[WASM_HANDLE], this);
+      tracked(this, "e", this[WASM_HANDLE]);
     }
     get value() { return fromToken(wasmHost(OP.WASM_GLOBAL, this[WASM_HANDLE], "get", "")); }
     set value(v) { const [type] = host(OP.WASM_GLOBAL, this[WASM_HANDLE], "type", "").split("\t"); wasmHost(OP.WASM_GLOBAL, this[WASM_HANDLE], "set", toToken(type, v)); }
@@ -3093,7 +3116,7 @@
     throw new TypeError("WebAssembly needs the module's bytes (an ArrayBuffer or a typed array)");
   };
   class Module {
-    constructor(bytes) { this[WASM_HANDLE] = wasmHost(OP.WASM_COMPILE, wasmBytes(bytes)); }
+    constructor(bytes) { this[WASM_HANDLE] = wasmHost(OP.WASM_COMPILE, wasmBytes(bytes)); tracked(this, "m", this[WASM_HANDLE]); }
     static _info(m) { return host(OP.WASM_MODULE_INFO, m[WASM_HANDLE]).split("\n").filter(Boolean).map((l) => l.split("\t")); }
     static imports(m) { return Module._info(m).filter((p) => p[0] === "i").map(([, module, name, kind]) => ({ module, name, kind })); }
     static exports(m) { return Module._info(m).filter((p) => p[0] === "e").map(([, name, kind]) => ({ name, kind })); }
@@ -3119,7 +3142,9 @@
         return "h" + v[WASM_HANDLE];
       });
       links.set(link, fns);
-      const id = wasmHost(OP.WASM_INSTANTIATE, module[WASM_HANDLE], link, spec.join("\t"));
+      let id;
+      try { id = wasmHost(OP.WASM_INSTANTIATE, module[WASM_HANDLE], link, spec.join("\t")); } catch (e) { links.delete(link); throw e; }
+      tracked(this, "i", id);
       const exports = Object.create(null);
       for (const line of host(OP.WASM_EXPORTS, id).split("\n").filter(Boolean)) {
         const [name, kind, handle] = line.split("\t");
