@@ -120,6 +120,8 @@ struct WorkerHost {
     wake: Option<Instant>,
     /// The worker called `close()`.
     closed: bool,
+    /// Its WebAssembly modules and instances.
+    wasm: Option<Box<crate::wasm::Wasm>>,
     shared: Arc<Shared>,
     tell: Box<dyn Fn(WorkerEvent) + Send>,
 }
@@ -157,6 +159,7 @@ impl js::Host for WorkerHost {
                 self.closed = true;
                 Value::Undefined
             }
+            op::WASM_COMPILE..=op::WASM_VALIDATE => crate::wasm::host_call(&mut self.wasm, op, args)?,
             _ => return Err("This is not available in a worker".into()),
         })
     }
@@ -175,7 +178,15 @@ fn run(
 ) {
     js::interrupt_when(shared.stop.clone());
     let name = url.to_string();
-    let mut host = WorkerHost { url, started: Instant::now(), wake: None, closed: false, shared: shared.clone(), tell };
+    let mut host = WorkerHost {
+        url,
+        started: Instant::now(),
+        wake: None,
+        closed: false,
+        wasm: None,
+        shared: shared.clone(),
+        tell,
+    };
     let mut rt = match js::with_host(&mut host, || (engine.create)()) {
         Ok(rt) => rt,
         Err(e) => {

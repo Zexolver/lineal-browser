@@ -75,3 +75,14 @@ codegen-units = 1
 # names stay in so the log says where it happened (line tables would make it 7x the size).
 panic = "unwind"
 strip = "debuginfo"
+
+# The WebAssembly interpreter is built for speed, not size: pages run proof-of-work in it
+# (Brave Search's bot check hashes with Argon2), and "s" makes it several times slower.
+[profile.release.package.wasmi]
+opt-level = 3
+[profile.release.package.wasmi_core]
+opt-level = 3
+[profile.release.package.wasmi_ir]
+opt-level = 3
+[profile.release.package.wasmi_collections]
+opt-level = 3

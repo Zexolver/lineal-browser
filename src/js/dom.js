@@ -2988,14 +2988,20 @@
       default: return Number(t);
     }
   };
-  // Memories JavaScript holds a buffer of; when wasm moves or grows them, the buffers are detached.
+  // Memories JavaScript holds a buffer of (handle -> [buffer, version]). When some memory moved
+  // or grew (the generation changed), the buffers of those that did are detached; the others
+  // stay as they are (one instance's memory growing must not detach another's).
   let wasmGeneration = -1;
   const memoryBuffers = new Map();
+  const memorySync = (h) => wasmHost(OP.WASM_MEMORY_SYNC, h).split("\t").map(Number);
   const noteGeneration = (generation) => {
     if (generation === wasmGeneration) return;
     wasmGeneration = generation;
-    for (const buffer of memoryBuffers.values()) hostDetach(buffer);
-    memoryBuffers.clear();
+    for (const [h, [buffer, version]] of Array.from(memoryBuffers)) {
+      if (memorySync(h)[1] === version) continue;
+      hostDetach(buffer);
+      memoryBuffers.delete(h);
+    }
   };
   const links = new Map(); // link -> the JavaScript functions an instance imports, by import index
   let nextLink = 1;
@@ -3048,13 +3054,14 @@
     }
     get buffer() {
       const h = this[WASM_HANDLE];
-      let buffer = memoryBuffers.get(h);
-      if (!buffer) {
-        noteGeneration(host(OP.WASM_MEMORY_SYNC, h));
-        buffer = hostBuffer(h);
-        memoryBuffers.set(h, buffer);
+      let held = memoryBuffers.get(h);
+      if (!held) {
+        const [generation, version] = memorySync(h);
+        noteGeneration(generation);
+        held = [hostBuffer(h), version];
+        memoryBuffers.set(h, held);
       }
-      return buffer;
+      return held[0];
     }
     grow(delta) { const [old, generation] = wasmHost(OP.WASM_MEMORY_GROW, this[WASM_HANDLE], Number(delta)).split("\t"); noteGeneration(+generation); return +old; }
   }
@@ -4018,6 +4025,8 @@
       location: where, origin: parseURL(host(OP.LOCATION))[8], WorkerGlobalScope, DedicatedWorkerGlobalScope,
       postMessage(data) { host(OP.WORKER_SEND, packed(data)); },
       close() { host(OP.WORKER_CLOSE); },
+      // (Proof-of-work captchas hash in WebAssembly in a worker: Brave Search's does.)
+      ...(hostBuffer ? { WebAssembly } : {}),
       importScripts(...urls) { if (urls.length) throw new DOMException("importScripts() is not available yet", "NetworkError"); },
     }, everywhere));
   } else {

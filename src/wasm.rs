@@ -61,6 +61,9 @@ pub struct Wasm {
     generation: u64,
     /// Where each memory's bytes were last time: memory handle -> (address, length).
     seen: HashMap<usize, (usize, usize)>,
+    /// How many times each memory has moved or changed size: JavaScript keeps its buffer of a
+    /// memory that did not (another instance's memory growing must not detach it).
+    versions: HashMap<usize, u64>,
 }
 
 fn kind_of(ty: &ExternType) -> &'static str {
@@ -140,6 +143,7 @@ impl Wasm {
             next_call: 1,
             generation: 0,
             seen: HashMap::new(),
+            versions: HashMap::new(),
         }
     }
 
@@ -407,6 +411,7 @@ impl Wasm {
                 self.seen.insert(handle, now);
                 crate::js::set_external_buffer(handle as u64, now.0 as *mut u8, now.1);
                 self.generation += 1;
+                *self.versions.entry(handle).or_default() += 1;
             }
         }
     }
@@ -429,10 +434,11 @@ impl Wasm {
     }
 
     /// The generation after making sure memory `handle` is known to JavaScript's engine.
-    pub fn memory_sync(&mut self, handle: usize) -> Result<u64, String> {
+    /// `WASM_MEMORY_SYNC`: `generation\tthis memory's version`.
+    pub fn memory_sync(&mut self, handle: usize) -> Result<String, String> {
         self.memory(handle)?;
         self.sync_memories();
-        Ok(self.generation)
+        Ok(format!("{}\t{}", self.generation, self.versions.get(&handle).copied().unwrap_or(0)))
     }
 
     /// `WASM_TABLE_NEW`
@@ -513,4 +519,38 @@ impl Wasm {
             _ => return Err("TypeError: unknown global action".into()),
         })
     }
+}
+
+/// The `WASM_*` host calls, for a page or a worker: `wasm` is that world's modules and instances
+/// (made on first use).
+pub fn host_call(wasm: &mut Option<Box<Wasm>>, op: u32, args: &[crate::js::Value]) -> Result<crate::js::Value, String> {
+    use crate::js::{Value, op};
+    let wasm = wasm.get_or_insert_with(|| Box::new(Wasm::new()));
+    let text = |i: usize| args.get(i).and_then(Value::str).unwrap_or("");
+    let int = |i: usize| args.get(i).and_then(Value::num).unwrap_or(0.0);
+    let handle = |i: usize| int(i) as usize;
+    let bytes = |i: usize| -> Vec<u8> { text(i).chars().map(|c| c as u32 as u8).collect() };
+    Ok(match op {
+        op::WASM_COMPILE => Value::Num(wasm.compile(&bytes(0))? as f64),
+        op::WASM_VALIDATE => Value::Bool(wasm.validate(&bytes(0))),
+        op::WASM_MODULE_INFO => Value::Str(wasm.module_info(handle(0))?),
+        op::WASM_INSTANTIATE => Value::Num(wasm.instantiate(handle(0), int(1) as u64, text(2))? as f64),
+        op::WASM_EXPORTS => Value::Str(wasm.exports(handle(0))?),
+        op::WASM_CALL => Value::Str(wasm.call(handle(0), text(1))?),
+        op::WASM_RESUME => Value::Str(wasm.resume(int(0) as u64, text(1))?),
+        op::WASM_ABORT => {
+            wasm.abort(int(0) as u64);
+            Value::Undefined
+        }
+        op::WASM_FUNC_TYPE => Value::Str(wasm.func_type(handle(0))?),
+        op::WASM_MEMORY_NEW => Value::Num(wasm.memory_new(int(0), int(1))? as f64),
+        op::WASM_MEMORY_GROW => Value::Str(wasm.memory_grow(handle(0), int(1))?),
+        op::WASM_MEMORY_SYNC => Value::Str(wasm.memory_sync(handle(0))?),
+        op::WASM_TABLE_NEW => Value::Num(wasm.table_new(text(0), int(1), int(2), text(3))? as f64),
+        op::WASM_TABLE => Value::Str(wasm.table(handle(0), text(1), int(2), text(3))?),
+        op::WASM_GLOBAL_NEW => {
+            Value::Num(wasm.global_new(text(0), args.get(1).is_some_and(Value::truthy), text(2))? as f64)
+        }
+        _ => Value::Str(wasm.global(handle(0), text(1), text(2))?),
+    })
 }

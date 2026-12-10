@@ -724,36 +724,7 @@ impl js::Host for PageHost<'_> {
                 self.state.note(if done { HistoryChange::Moved(delta) } else { HistoryChange::Go(delta) });
                 Value::Undefined
             }
-            op::WASM_COMPILE..=op::WASM_VALIDATE => {
-                let wasm = self.state.wasm.get_or_insert_with(|| Box::new(crate::wasm::Wasm::new()));
-                let text = |i: usize| args.get(i).and_then(Value::str).unwrap_or("");
-                let int = |i: usize| args.get(i).and_then(Value::num).unwrap_or(0.0);
-                let handle = |i: usize| int(i) as usize;
-                let bytes = |i: usize| -> Vec<u8> { text(i).chars().map(|c| c as u32 as u8).collect() };
-                match op {
-                    op::WASM_COMPILE => Value::Num(wasm.compile(&bytes(0))? as f64),
-                    op::WASM_VALIDATE => Value::Bool(wasm.validate(&bytes(0))),
-                    op::WASM_MODULE_INFO => Value::Str(wasm.module_info(handle(0))?),
-                    op::WASM_INSTANTIATE => Value::Num(wasm.instantiate(handle(0), int(1) as u64, text(2))? as f64),
-                    op::WASM_EXPORTS => Value::Str(wasm.exports(handle(0))?),
-                    op::WASM_CALL => Value::Str(wasm.call(handle(0), text(1))?),
-                    op::WASM_RESUME => Value::Str(wasm.resume(int(0) as u64, text(1))?),
-                    op::WASM_ABORT => {
-                        wasm.abort(int(0) as u64);
-                        Value::Undefined
-                    }
-                    op::WASM_FUNC_TYPE => Value::Str(wasm.func_type(handle(0))?),
-                    op::WASM_MEMORY_NEW => Value::Num(wasm.memory_new(int(0), int(1))? as f64),
-                    op::WASM_MEMORY_GROW => Value::Str(wasm.memory_grow(handle(0), int(1))?),
-                    op::WASM_MEMORY_SYNC => Value::Num(wasm.memory_sync(handle(0))? as f64),
-                    op::WASM_TABLE_NEW => Value::Num(wasm.table_new(text(0), int(1), int(2), text(3))? as f64),
-                    op::WASM_TABLE => Value::Str(wasm.table(handle(0), text(1), int(2), text(3))?),
-                    op::WASM_GLOBAL_NEW => {
-                        Value::Num(wasm.global_new(text(0), args.get(1).is_some_and(Value::truthy), text(2))? as f64)
-                    }
-                    _ => Value::Str(wasm.global(handle(0), text(1), text(2))?),
-                }
-            }
+            op::WASM_COMPILE..=op::WASM_VALIDATE => crate::wasm::host_call(&mut self.state.wasm, op, args)?,
             op::WS_OPEN => {
                 let url = self.state.url.join(str_arg(args, 0)?).map_err(|_| "The WebSocket address is not valid")?;
                 if !matches!(url.scheme(), "ws" | "wss") || url.fragment().is_some() {
