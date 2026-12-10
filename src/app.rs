@@ -1051,8 +1051,8 @@ mod tests {
         assert_eq!(r("example.org/a?b"), "https://example.org/a?b");
         assert_eq!(r("localhost:8080"), "http://localhost:8080/");
         assert_eq!(r("http://x.y"), "http://x.y/");
-        assert_eq!(r("rust tui"), "https://lite.duckduckgo.com/lite/?q=rust+tui");
-        assert_eq!(r("ratatui"), "https://lite.duckduckgo.com/lite/?q=ratatui");
+        assert_eq!(r("rust tui"), "https://search.brave.com/search?q=rust+tui");
+        assert_eq!(r("ratatui"), "https://search.brave.com/search?q=ratatui");
         assert_eq!(r(""), "about:home");
     }
 

@@ -131,7 +131,7 @@ pub fn about(url: &Url, search: &str) -> About {
     About::Page(Document { url: url.clone(), mime: "text/html".into(), text, status: 200 })
 }
 
-pub const DEFAULT_SEARCH: &str = "https://lite.duckduckgo.com/lite/?q=%s";
+pub const DEFAULT_SEARCH: &str = "https://search.brave.com/search?q=%s";
 
 pub fn search_url(template: &str, query: &str) -> String {
     let q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
