@@ -591,7 +591,7 @@ impl RowMap {
         let mut line_rows = Vec::with_capacity(lines.len()); // (first baseline, last baseline, row)
         let mut y = 0.0;
         let gap_rows = |ranges: &mut Vec<(f64, f64)>, from: f64, to: f64| {
-            let n = ((to - from) / CELL_H + 0.35).floor().max(0.0) as usize;
+            let n = ((to - from) / CELL_H + 0.5).floor().max(0.0) as usize;
             for i in 0..n {
                 let step = (to - from) / n as f64;
                 ranges.push((from + step * i as f64, from + step * (i + 1) as f64));
