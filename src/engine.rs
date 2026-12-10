@@ -603,17 +603,26 @@ fn place_hoisted(doc: &mut BaseDocument) {
     for root in roots {
         let Some(mut context) = doc.get_node_mut(root).and_then(|n| n.stacking_context.take()) else { continue };
         let tree = doc.tree();
+        let clips = |n: &blitz_dom::Node| {
+            use style::computed_values::overflow_x::T as Overflow;
+            n.primary_styles()
+                .is_some_and(|s| s.clone_overflow_x() != Overflow::Visible || s.clone_overflow_y() != Overflow::Visible)
+        };
+        // Elements lifted out of a box that clips (a scrolling list): see below.
+        let mut unhoist = Vec::new();
         for child in context.children.iter_mut() {
             // The offsets of the boxes between the stacking context and the element.
             let (mut x, mut y) = (0.0f32, 0.0f32);
-            let mut at = tree.get(child.node_id).and_then(|n| n.layout_parent.get());
-            let mut reached = false;
+            let parent = tree.get(child.node_id).and_then(|n| n.layout_parent.get());
+            let mut at = parent;
+            let (mut reached, mut clipped) = (false, false);
             while let Some(id) = at {
                 if id == root {
                     reached = true;
                     break;
                 }
                 let Some(node) = tree.get(id) else { break };
+                clipped |= clips(node);
                 let (location, scroll) = (node.final_layout().location, node.scroll_offset());
                 x += location.x - scroll.x as f32;
                 y += location.y - scroll.y as f32;
@@ -621,6 +630,29 @@ fn place_hoisted(doc: &mut BaseDocument) {
             }
             if reached {
                 (child.position.x, child.position.y) = (x, y);
+            }
+            if reached
+                && clipped
+                && let Some(parent) = parent
+            {
+                unhoist.push((child.node_id, parent));
+            }
+        }
+        // Blitz paints a lifted element with its stacking context, outside the clip of any box
+        // between the two: a chat's messages (positioned, with a z-index) spilled out of their
+        // scrolling list over the message box. Those are painted with their parent instead, in
+        // that box's clip (on top of their siblings; their z-index counts for no more).
+        if !unhoist.is_empty() {
+            context.children.retain(|c| !unhoist.iter().any(|&(id, _)| id == c.node_id));
+            context.negative_z_count = context.children.iter().take_while(|c| c.z_index < 0).count() as u32;
+            for &(id, parent) in &unhoist {
+                if let Some(p) = tree.get(parent) {
+                    let mut list = p.paint_children.borrow_mut();
+                    let list = list.get_or_insert_with(Default::default);
+                    if !list.contains(&id) {
+                        list.push(id);
+                    }
+                }
             }
         }
         context.compute_content_size(doc);
